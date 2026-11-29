@@ -43,6 +43,9 @@ engine.sync(h, b"1+1")                # bytes  — sent as a raw string query
 engine.sync(h, ["set", "a", 2])       # list   — sent as a function call (func, args…)
 ```
 
+`sync` and `async_` can be called from several Python threads at once, each on
+its own handle.
+
 ## Features
 
 - **Evaluate** Chili or Pepper expressions from Python

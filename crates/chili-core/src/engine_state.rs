@@ -48,8 +48,8 @@ use crate::{
     parse, read_chili_ipc_msg, serde6, serde9,
     side_effect_fn::SIDE_EFFECT_FN,
     utils::{
-        self, MessageType, convert_list_to_df, read_q_msg, read_q_table_name, send_auth,
-        unpack_socket,
+        self, MessageType, connect_with_timeout, convert_list_to_df, read_q_msg,
+        read_q_table_name, send_auth, unpack_socket,
     },
 };
 
@@ -1391,14 +1391,18 @@ impl EngineState {
 
         let (host, port, user, password) = unpack_socket(socket)?;
 
-        let mut stream = match TcpStream::connect(format!("{}:{}", host, port)) {
-            Ok(s) => s,
-            Err(e) => return Err(SpicyError::Err(e.to_string())),
-        };
+        let handshake_timeout = Duration::from_secs(AUTH_TIMEOUT_SECS);
+        let mut stream = connect_with_timeout(&host, &port, handshake_timeout)?;
         // Non-fatal: the connection still works, just with Nagle delays.
         let _ = stream.set_nodelay(true);
 
+        // A listener that cannot accept (e.g. out of file descriptors) leaves a
+        // queued connect waiting forever for the version byte.
+        let _ = stream.set_read_timeout(Some(handshake_timeout));
+        let _ = stream.set_write_timeout(Some(handshake_timeout));
         let remote_version = send_auth(&mut stream, &user, &password, version)?;
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
 
         if remote_version != version {
             // The peer may already have reset the socket (ENOTCONN).
@@ -1460,6 +1464,15 @@ impl EngineState {
     /// `conn_id` of the connection currently registered under `h`.
     pub fn conn_id(&self, h: i64) -> Option<u64> {
         self.handle.read().get(&h).map(|hd| hd.conn_id)
+    }
+
+    /// Whether connection `conn_id` is still registered under `h` and not
+    /// closed or shed. Readers check this before evaluating each frame.
+    pub(crate) fn is_conn_live(&self, h: i64, conn_id: u64) -> bool {
+        self.handle
+            .read()
+            .get(&h)
+            .is_some_and(|hd| hd.conn_id == conn_id && hd.conn_type != ConnType::Disconnected)
     }
 
     pub(crate) fn registered_handle(&self, h: i64) -> Option<RegisteredHandle> {
@@ -4328,7 +4341,7 @@ impl EngineState {
                     {
                         break;
                     }
-                    info!("accept failed, skipping: {}", e);
+                    warn!("accept failed, skipping: {}", e);
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 }

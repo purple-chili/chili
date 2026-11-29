@@ -1,7 +1,7 @@
 use std::{
     env,
     io::{Read, Write},
-    net::TcpStream,
+    net::{TcpStream, ToSocketAddrs},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, LazyLock, mpsc},
     time::Duration,
@@ -464,10 +464,35 @@ pub fn send_auth(
         .write_all(&buf)
         .map_err(|e| SpicyError::Err(e.to_string()))?;
     let mut version = [0u8; 1];
-    stream
-        .read_exact(&mut version)
-        .map_err(|_| SpicyError::Err("authentication failed, wrong credentials".to_owned()))?;
+    stream.read_exact(&mut version).map_err(|e| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            SpicyError::Err("handshake timed out, no reply from the server".to_owned())
+        }
+        _ => SpicyError::Err("authentication failed, wrong credentials".to_owned()),
+    })?;
     Ok(version[0])
+}
+
+/// Connect to `host:port`, trying each resolved address with `timeout`.
+pub fn connect_with_timeout(
+    host: &str,
+    port: &str,
+    timeout: Duration,
+) -> Result<TcpStream, SpicyError> {
+    let addrs = format!("{}:{}", host, port)
+        .to_socket_addrs()
+        .map_err(|e| SpicyError::Err(e.to_string()))?;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(SpicyError::Err(match last_err {
+        Some(e) => e.to_string(),
+        None => format!("could not resolve '{}:{}'", host, port),
+    }))
 }
 
 pub fn read_q_msg(
@@ -1053,6 +1078,11 @@ pub(crate) fn handle_registered_q_conn(
             }
         };
 
+        // A frame read after a local close or shed is dropped, not evaluated.
+        if !state.is_conn_live(handle, cleanup.registration.conn_id) {
+            break;
+        }
+
         // Subscriber hold mode: park Async frames until `.handle.release`.
         if message_type == MessageType::Async
             && let Some(hold) = hold.as_ref()
@@ -1295,6 +1325,11 @@ pub(crate) fn handle_registered_chili_conn(
                 continue;
             }
         };
+
+        // A frame read after a local close or shed is dropped, not evaluated.
+        if !state.is_conn_live(handle, cleanup.registration.conn_id) {
+            break;
+        }
 
         // Subscriber hold mode: park Async frames until `.handle.release`.
         if message_type == MessageType::Async

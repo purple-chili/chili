@@ -795,10 +795,8 @@ class ChiliEngine:
         self.fn_call(".handle.fsync", [handle_num])
 
     def sync(self, handle_num: int, query: str) -> Any:
-        self.fn_call("set", ["pyHandle", handle_num])
-        return self.fn_call("pyHandle", [query])
+        return self.engine.execute(handle_num, query)
 
     def async_(self, handle_num: int, query: str) -> Any:
         neg_handle_num = handle_num if handle_num < 0 else -handle_num
-        self.fn_call("set", ["pyHandle", neg_handle_num])
-        return self.fn_call("pyHandle", [query])
+        return self.engine.execute(neg_handle_num, query)

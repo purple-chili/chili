@@ -272,6 +272,69 @@ fn timed_out_eval_keeps_the_inbound_slot_reserved_until_it_returns() {
 }
 
 #[test]
+fn open_handle_times_out_when_the_listener_never_answers() {
+    // Bound but never accepted: the connect completes in the kernel backlog.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = EngineState::initialize();
+    let started = Instant::now();
+    let err = client
+        .open_handle(&format!("chili://127.0.0.1:{port}"), 0)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("handshake timed out"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(handle_nums(&client).is_empty());
+}
+
+#[test]
+fn frames_read_after_a_local_close_are_not_evaluated() {
+    let (server, port) = start_server();
+    let close_self = Func::new_side_effect_built_in_fn(
+        Some(Box::new(|state, _, args| {
+            state.close_handle(&args[0].to_i64()?)?;
+            state.set_var("closed", SpicyObj::Null)?;
+            Ok(SpicyObj::Null)
+        })),
+        1,
+        "close_self",
+        &["handle"],
+    );
+    let mark = Func::new_side_effect_built_in_fn(
+        Some(Box::new(|state, _, _| {
+            state.set_var("marked", SpicyObj::Null)?;
+            Ok(SpicyObj::Null)
+        })),
+        1,
+        "mark",
+        &["arg"],
+    );
+    server.set_var("close_self", SpicyObj::Fn(close_self)).unwrap();
+    server.set_var("mark", SpicyObj::Fn(mark)).unwrap();
+
+    let mut client = connect(port);
+    let h = incoming(&server);
+    let mut bytes = Vec::new();
+    for msg in [
+        SpicyObj::MixedList(vec![SpicyObj::Symbol("close_self".into()), SpicyObj::I64(h)]),
+        SpicyObj::MixedList(vec![SpicyObj::Symbol("mark".into()), SpicyObj::I64(1)]),
+    ] {
+        let chunks = chili_core::serde9::serialize(&msg, false).unwrap();
+        let len = chunks.iter().map(|c| c.len()).sum::<usize>() as u64;
+        bytes.extend_from_slice(&[1, utils::MessageType::Async as u8, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&len.to_le_bytes());
+        chunks.iter().for_each(|c| bytes.extend_from_slice(c));
+    }
+    client.write_all(&bytes).unwrap();
+
+    wait_for(|| server.get_var("closed").is_ok());
+    // Long enough for a reader that did not stop to evaluate the queued frame.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(server.get_var("marked").is_err());
+    server.shutdown();
+}
+
+#[test]
 fn subscribing_on_a_non_outgoing_handle_keeps_the_handle() {
     let engine = Arc::new(EngineState::initialize());
     engine.set_arc_self(Arc::clone(&engine)).unwrap();

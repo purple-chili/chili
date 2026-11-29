@@ -732,6 +732,14 @@ impl PyEngineState {
         spicy_to_py(py, obj?)
     }
 
+    /// Send `query` on handle `h`: sync when `h > 0`, async when `h < 0`.
+    fn execute(&self, py: Python<'_>, h: i64, query: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.check_fork()?;
+        let query = spicy_from_py_bound(&query)?;
+        let obj = py.detach(move || map_spicy_error(self.inner.execute(&h, &query)));
+        spicy_to_py(py, obj?)
+    }
+
     /// Load a partitioned database from the given directory.
     ///
     /// The GIL is released around `EngineState::load_par_df` so concurrent

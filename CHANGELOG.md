@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.10] - 2026-11-29
+
+### Fixed
+
+- An inbound connection's reader no longer evaluates messages it reads after
+  the connection was closed with `.handle.close` or shed. A message whose
+  evaluation already started still runs to completion.
+- `.handle.open` on `q://` and `chili://` waits at most 5 seconds to connect
+  and 5 seconds for the handshake reply, then fails with `handshake timed out`.
+  It previously blocked forever when the listener could not accept, for
+  example when it was out of file descriptors.
+- Python `ChiliEngine.sync` and `async_` are safe to call from several threads.
+  They no longer pass the handle through a shared `pyHandle` variable.
+- A failed `accept` on the listener is logged as a warning.
+
 ## [0.11.9] - 2026-11-28
 
 ### Fixed
