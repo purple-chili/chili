@@ -1184,6 +1184,23 @@ pub static BUILT_IN_FN: LazyLock<HashMap<String, Func>> = LazyLock::new(|| {
             ),
         ),
         (
+            "wparcBatches".to_owned(),
+            Func::new_built_in_fn(
+                Some(Box::new(io::write_partition_batches)),
+                7,
+                "wparcBatches",
+                &[
+                    "path",
+                    "partition",
+                    "table",
+                    "batches",
+                    "row_group_rows",
+                    "overwrite",
+                    "compression",
+                ],
+            ),
+        ),
+        (
             "wtxt".to_owned(),
             Func::new_built_in_fn(
                 Some(Box::new(io::write_txt)),

@@ -1,5 +1,6 @@
 """Python bindings for Chili's ``EngineState`` (Rust ``chili-core``)."""
 
+from collections.abc import Iterable
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -527,6 +528,29 @@ class ChiliEngine:
                 overwrite,
                 compression,
             ],
+        )
+
+    def write_partitioned_df_batches(
+        self,
+        batches: Iterable[pl.DataFrame],
+        hdb_path: str,
+        table: str,
+        partition: date | int | str,
+        row_group_rows: int,
+        *,
+        overwrite: bool = False,
+        compression: Optional[str] = None,
+    ) -> int:
+        """Write ordered batches to one partition shard and return its byte size.
+
+        Batches are consumed once in iteration order. Supply at least one
+        DataFrame to define the schema. Every full row group has exactly
+        ``row_group_rows`` rows, with a shorter final group when needed.
+        """
+        if isinstance(partition, str):
+            partition = datetime.strptime(partition, "%Y.%m.%d").date()
+        return self.engine.write_partition_batches(
+            batches, hdb_path, table, partition, row_group_rows, overwrite, compression
         )
 
     def load_partitioned_df(self, hdb_path: str) -> None:

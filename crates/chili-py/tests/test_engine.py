@@ -517,6 +517,45 @@ def tmp_hdb(tmp_path):
     return hdb
 
 
+def test_write_partitioned_df_batches_consumes_a_generator(engine, tmp_path):
+    consumed = []
+
+    def batches():
+        for values in ([1, 2], [3, 4, 5], [6]):
+            if values == [6]:
+                (staged,) = (tmp_path / "quotes").glob(".chili-partition-*")
+                assert staged.stat().st_size > 4
+            consumed.append(values)
+            yield pl.DataFrame({"value": values})
+
+    size = engine.write_partitioned_df_batches(
+        batches(), str(tmp_path), "quotes", "2026.01.01", 4, compression="snappy"
+    )
+    shard = tmp_path / "quotes" / "2026.01.01_0000"
+    assert size == shard.stat().st_size
+    assert consumed == [[1, 2], [3, 4, 5], [6]]
+    assert pl.read_parquet(shard)["value"].to_list() == [1, 2, 3, 4, 5, 6]
+
+
+def test_failed_batch_iterator_does_not_replace_partition(engine, tmp_path):
+    root = str(tmp_path)
+    engine.write_partitioned_df_batches(
+        [pl.DataFrame({"value": [42]})], root, "quotes", 2026, 1, overwrite=True
+    )
+
+    def batches():
+        yield pl.DataFrame({"value": [99]})
+        raise ValueError("source failed")
+
+    with pytest.raises(ValueError, match="source failed"):
+        engine.write_partitioned_df_batches(
+            batches(), root, "quotes", 2026, 1, overwrite=True
+        )
+    table = tmp_path / "quotes"
+    assert sorted(p.name for p in table.iterdir()) == ["2026_0000", "schema"]
+    assert pl.read_parquet(table / "2026_0000")["value"].to_list() == [42]
+
+
 class TestOverwritePartition:
     def test_overwrite_returns_positive(self, engine: ChiliEngine, tmp_hdb):
         new_df = pl.DataFrame({"sym": ["AAPL"], "close": [20000]})

@@ -72,6 +72,21 @@ its own handle.
 | `datetime.datetime` | `Datetime`  |
 | `polars.DataFrame`  | `DataFrame` |
 
+`ChiliEngine.write_partitioned_df_batches` accepts an iterable of already
+ordered Polars DataFrames and writes a date or year partition one row group at
+a time. For example, this writes with full row groups of 65,536 rows and Zstd
+compression.
+
+```python
+engine.write_partitioned_df_batches(
+    batches, "/data/hdb", "trade", "2026.01.01", 65_536, overwrite=True
+)
+```
+
+The iterable supplies at least one DataFrame to define the schema. Batches
+use the same schema and are written in iteration order. The return value is
+the published shard's size in bytes.
+
 ## Development
 
 For buffers read or flushed concurrently, symbol-form `vstack` enables automatic

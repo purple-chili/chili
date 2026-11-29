@@ -952,13 +952,19 @@ fn eval_ipc_catch_panic(
     stack: &mut Stack,
     query: &SpicyObj,
     src: &str,
-) -> SpicyResult<SpicyObj> {
-    match catch_unwind(AssertUnwindSafe(|| state.eval_with_pre_hook(stack, query, src))) {
+    conn_id: Option<u64>,
+) -> Option<SpicyResult<SpicyObj>> {
+    let handle = stack.h;
+    match catch_unwind(AssertUnwindSafe(|| {
+        state.eval_with_pre_hook_if(stack, query, src, || {
+            conn_id.is_none_or(|id| state.is_conn_live(handle, id))
+        })
+    })) {
         Ok(result) => result,
         Err(payload) => {
             let msg = panic_payload_message(payload);
             error!("IPC eval panicked: {}", msg);
-            Err(SpicyError::EvalErr(format!("eval panicked: {msg}")))
+            Some(Err(SpicyError::EvalErr(format!("eval panicked: {msg}"))))
         }
     }
 }
@@ -974,10 +980,23 @@ pub fn eval_ipc_with_timeout(
     query: &SpicyObj,
     src: &str,
 ) -> IpcEvalResult {
+    eval_ipc_for_connection(state, user, handle, query, src, None)
+        .expect("unconditional evaluation")
+}
+
+fn eval_ipc_for_connection(
+    state: &Arc<EngineState>,
+    user: &str,
+    handle: i64,
+    query: &SpicyObj,
+    src: &str,
+    conn_id: Option<u64>,
+) -> Option<IpcEvalResult> {
     let timeout_ms = state.eval_timeout_ms();
     if timeout_ms <= 0 {
         let mut stack = Stack::new(None, 0, handle, user);
-        return IpcEvalResult::Finished(eval_ipc_catch_panic(state, &mut stack, query, src));
+        return eval_ipc_catch_panic(state, &mut stack, query, src, conn_id)
+            .map(IpcEvalResult::Finished);
     }
 
     let (tx, rx) = mpsc::sync_channel(1);
@@ -990,15 +1009,17 @@ pub fn eval_ipc_with_timeout(
         // The worker may outlive the reader after a timeout and still use this.h.
         let _slot = slot;
         let mut stack = Stack::new(None, 0, handle, &user);
-        let _ = tx.send(eval_ipc_catch_panic(&state, &mut stack, &query, &src));
+        let _ = tx.send(eval_ipc_catch_panic(
+            &state, &mut stack, &query, &src, conn_id,
+        ));
     });
 
     match rx.recv_timeout(Duration::from_millis(timeout_ms as u64)) {
-        Ok(result) => IpcEvalResult::Finished(result),
-        Err(mpsc::RecvTimeoutError::Timeout) => IpcEvalResult::TimedOut,
-        Err(mpsc::RecvTimeoutError::Disconnected) => IpcEvalResult::Finished(Err(
+        Ok(result) => result.map(IpcEvalResult::Finished),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(IpcEvalResult::TimedOut),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(IpcEvalResult::Finished(Err(
             SpicyError::EvalErr("eval worker exited before returning".into()),
-        )),
+        ))),
     }
 }
 
@@ -1100,9 +1121,17 @@ pub(crate) fn handle_registered_q_conn(
         } else {
             format!("ipc{}.pep", handle)
         };
-        let res = match eval_ipc_with_timeout(&state, user, handle, &obj, &src_path) {
-            IpcEvalResult::Finished(res) => res,
-            IpcEvalResult::TimedOut => {
+        let res = match eval_ipc_for_connection(
+            &state,
+            user,
+            handle,
+            &obj,
+            &src_path,
+            Some(cleanup.registration.conn_id),
+        ) {
+            None => break,
+            Some(IpcEvalResult::Finished(res)) => res,
+            Some(IpcEvalResult::TimedOut) => {
                 let err = SpicyError::EvalErr(format!(
                     "eval timed out after {}ms",
                     state.eval_timeout_ms()
@@ -1348,9 +1377,17 @@ pub(crate) fn handle_registered_chili_conn(
             format!("ipc{}.pep", handle)
         };
         debug!("eval chili IPC message: {:?}", any);
-        let res = match eval_ipc_with_timeout(&state, user, handle, &any, &src_path) {
-            IpcEvalResult::Finished(res) => res,
-            IpcEvalResult::TimedOut => {
+        let res = match eval_ipc_for_connection(
+            &state,
+            user,
+            handle,
+            &any,
+            &src_path,
+            Some(cleanup.registration.conn_id),
+        ) {
+            None => break,
+            Some(IpcEvalResult::Finished(res)) => res,
+            Some(IpcEvalResult::TimedOut) => {
                 let err = SpicyError::EvalErr(format!(
                     "eval timed out after {}ms",
                     state.eval_timeout_ms()

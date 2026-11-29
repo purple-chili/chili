@@ -3,15 +3,16 @@ use polars::{
     io::{
         SerReader, SerWriter,
         csv::read::{CsvParseOptions, CsvReadOptions},
-        parquet::write::{ParquetCompression, ParquetWriteOptions},
+        parquet::write::{BatchedWriter, ParquetCompression, ParquetWriteOptions},
     },
     lazy::{
         dsl::col,
         frame::{LazyFrame, ScanArgsParquet},
     },
     prelude::{
-        Categories, CsvWriter, Engine, FileWriteFormat, IntoLazy, JsonFormat, JsonReader, JsonWriter,
-        ParquetReader, PlRefPath, PlSmallStr, SinkDestination, SinkTarget, UnifiedSinkArgs,
+        AnyValue, Categories, Column, CsvWriter, DataFrame, Engine, FileWriteFormat, IntoLazy,
+        JsonFormat, JsonReader, JsonWriter, ParquetReader, ParquetWriter, PlRefPath, PlSmallStr,
+        Scalar, SinkDestination, SinkTarget, UnifiedSinkArgs,
     },
 };
 use std::{
@@ -449,6 +450,356 @@ fn sync_partition_directory(_path: &Path) -> SpicyResult<()> {
     Ok(())
 }
 
+fn partition_table_dir(hdb_path: &Path, table_name: &str) -> SpicyResult<PathBuf> {
+    let table_path = hdb_path.join(table_name);
+    if !table_path.exists() {
+        match fs::create_dir(&table_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(partition_io_error("create table directory", &table_path, e)),
+        }
+    }
+    if !table_path.is_dir() {
+        return Err(SpicyError::Err(format!(
+            "{} is not a directory",
+            table_path.display()
+        )));
+    }
+    Ok(table_path)
+}
+
+fn ensure_partition_schema(table_path: &Path, df: &DataFrame, overwrite: bool) -> SpicyResult<()> {
+    let schema_path = table_path.join("schema");
+    let validate_schema = if schema_path.exists() {
+        true
+    } else {
+        let mut schema = partition_tempfile(table_path)?;
+        util::write_parquet_to_file(
+            schema.as_file_mut(),
+            &df.clear(),
+            None,
+            ParquetCompression::default(),
+        )?;
+        sync_partition_file(schema.as_file(), schema.path())?;
+        match schema.persist_noclobber(&schema_path) {
+            Ok(file) => {
+                sync_partition_directory(table_path)?;
+                if let Some(parent) = table_path.parent() {
+                    sync_partition_directory(parent)?;
+                }
+                #[cfg(target_vendor = "apple")]
+                sync_partition_file(&file, &schema_path)?;
+                #[cfg(not(target_vendor = "apple"))]
+                drop(file);
+                false
+            }
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => true,
+            Err(e) => return Err(partition_io_error("publish schema", &schema_path, e.error)),
+        }
+    };
+    if validate_schema {
+        let f = File::open(&schema_path).map_err(|e| SpicyError::Err(e.to_string()))?;
+        #[cfg(unix)]
+        if overwrite {
+            sync_partition_file(&f, &schema_path)?;
+        }
+        let schema_df = ParquetReader::new(f)
+            .finish()
+            .map_err(|e| SpicyError::Err(e.to_string()))?;
+        if !schema_df.get_column_names().eq(&df.get_column_names()) {
+            return Err(SpicyError::Err(format!(
+                "Column names mismatch:\n\
+                   - expected: {:?}\n\
+                   - got:      {:?}",
+                schema_df.get_column_names(),
+                df.get_column_names()
+            )));
+        }
+        let mut err_msg = String::new();
+        schema_df
+            .columns()
+            .iter()
+            .zip(df.columns().iter())
+            .for_each(|(col0, col1)| {
+                if col0.dtype() != col1.dtype() {
+                    err_msg.push_str(&format!(
+                        "Column '{}' has different data type: expected {:?}, got {:?}",
+                        col0.name(),
+                        col0.dtype(),
+                        col1.dtype()
+                    ));
+                }
+            });
+        if !err_msg.is_empty() {
+            return Err(SpicyError::Err(err_msg));
+        }
+    }
+    Ok(())
+}
+
+fn publish_partition_overwrite(
+    tmp: tempfile::NamedTempFile,
+    final_path: &Path,
+    existing_sub_parts: &[PathBuf],
+) -> SpicyResult<()> {
+    let table_path = final_path.parent().expect("shard path has a parent");
+    sync_partition_file(tmp.as_file(), tmp.path())?;
+    let published = tmp
+        .persist(final_path)
+        .map_err(|e| partition_io_error("publish partition", final_path, e.error))?;
+    sync_partition_directory(table_path)?;
+    // The table directory itself may have been created by this or an earlier write.
+    if let Some(parent) = table_path.parent() {
+        sync_partition_directory(parent)?;
+    }
+    #[cfg(target_vendor = "apple")]
+    sync_partition_file(&published, final_path)?;
+    #[cfg(not(target_vendor = "apple"))]
+    drop(published);
+
+    let mut removed_shards = false;
+    for path in existing_sub_parts {
+        if path != final_path {
+            match fs::remove_file(path) {
+                Ok(()) => removed_shards = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(partition_io_error("remove old shard", path, e)),
+            }
+        }
+    }
+    if removed_shards {
+        sync_partition_directory(table_path)?;
+        #[cfg(target_vendor = "apple")]
+        sync_partition_file(&published, final_path)?;
+    }
+    Ok(())
+}
+
+/// Write one date or year partition from already ordered batches.
+/// A full row group is emitted as soon as it is available.
+pub struct OrderedPartitionWriter {
+    partition: SpicyObj,
+    path: PathBuf,
+    row_group_rows: usize,
+    overwrite: bool,
+    codec: ParquetCompression,
+    data: Option<OrderedPartitionData>,
+    tmp: tempfile::NamedTempFile,
+    failed: bool,
+}
+
+struct OrderedPartitionData {
+    schema: DataFrame,
+    pending: DataFrame,
+    writer: BatchedWriter<File>,
+}
+
+impl OrderedPartitionWriter {
+    pub fn new(
+        hdb_path: &str,
+        partition: &SpicyObj,
+        table: &str,
+        row_group_rows: usize,
+        overwrite: bool,
+        compression: Option<&str>,
+    ) -> SpicyResult<Self> {
+        if row_group_rows == 0 {
+            return Err(SpicyError::Err("row_group_rows must be positive".into()));
+        }
+        if !matches!(partition, SpicyObj::Date(_) | SpicyObj::I64(1000..=3999)) {
+            return Err(SpicyError::Err(
+                "partition must be a date or year from 1000 to 3999".into(),
+            ));
+        }
+        let codec = util::parse_parquet_compression(compression)?;
+        let table_path = partition_table_dir(&canon_cached(hdb_path)?, table)?;
+        Ok(Self {
+            partition: partition.clone(),
+            path: table_path.join(partition.to_string()),
+            row_group_rows,
+            overwrite,
+            codec,
+            data: None,
+            tmp: partition_tempfile(&table_path)?,
+            failed: false,
+        })
+    }
+
+    pub fn write_batch(&mut self, batch: DataFrame) -> SpicyResult<()> {
+        let result = self.write_batch_inner(batch);
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn write_batch_inner(&mut self, mut batch: DataFrame) -> SpicyResult<()> {
+        let (name, value) = match self.partition {
+            SpicyObj::Date(day) => ("date", Scalar::new(DataType::Date, AnyValue::Date(day))),
+            SpicyObj::I64(year) => ("year", Scalar::new(DataType::Int64, AnyValue::Int64(year))),
+            _ => unreachable!("partition validated at construction"),
+        };
+        if batch.get_column_index(name).is_none() {
+            let column = Column::new_scalar(name.into(), value, batch.height());
+            batch.insert_column(0, column).map_err(parquet_error)?;
+        }
+        if self.data.is_none() {
+            let schema = batch.clear();
+            let file = self.tmp.as_file().try_clone().map_err(|err| {
+                partition_io_error("duplicate staged shard", self.tmp.path(), err)
+            })?;
+            let writer = ParquetWriter::new(file)
+                .with_compression(self.codec.clone())
+                .batched(schema.schema())
+                .map_err(parquet_error)?;
+            self.data = Some(OrderedPartitionData {
+                pending: schema.clear(),
+                schema,
+                writer,
+            });
+        }
+        let data = self.data.as_mut().expect("writer initialized above");
+        if batch.schema() != data.schema.schema() {
+            return Err(SpicyError::Err(
+                "partition batches must have the same schema".into(),
+            ));
+        }
+        let mut start = 0;
+        while start < batch.height() {
+            let remaining = self.row_group_rows - data.pending.height();
+            let count = remaining.min(batch.height() - start);
+            data.pending
+                .vstack_mut_owned(batch.slice(start as i64, count))
+                .map_err(parquet_error)?;
+            start += count;
+            if data.pending.height() == self.row_group_rows {
+                data.flush_group()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> SpicyResult<u64> {
+        if self.failed {
+            return Err(SpicyError::Err(
+                "cannot publish after a batch write failed".into(),
+            ));
+        }
+        let mut data = self.data.ok_or_else(|| {
+            SpicyError::Err(
+                "partition write requires at least one batch to supply the schema".into(),
+            )
+        })?;
+        data.flush_group()?;
+        let size = data.writer.finish().map_err(parquet_error)?;
+        drop(data.writer);
+        let table_path = self.path.parent().expect("partition path has a parent");
+        ensure_partition_schema(table_path, &data.schema, self.overwrite)?;
+        let existing = partition_shards(&self.path)?;
+        if self.overwrite {
+            let final_path = partition_shard_path(&self.path, 0);
+            publish_partition_overwrite(self.tmp, &final_path, &existing)?;
+        } else {
+            let start = existing
+                .iter()
+                .filter_map(|shard| {
+                    shard
+                        .file_name()?
+                        .to_str()?
+                        .rsplit_once('_')?
+                        .1
+                        .parse::<u16>()
+                        .ok()
+                })
+                .max()
+                .map_or(0, |index| usize::from(index) + 1);
+            publish_partition_append(self.tmp, &self.path, start)?;
+        }
+        Ok(size)
+    }
+}
+
+impl OrderedPartitionData {
+    fn flush_group(&mut self) -> SpicyResult<()> {
+        if self.pending.height() > 0 {
+            let mut group = std::mem::replace(&mut self.pending, self.schema.clear());
+            // BatchedWriter emits one row group per aligned Arrow chunk.
+            group.rechunk_mut_par();
+            self.writer.write_batch(&group).map_err(parquet_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn parquet_error(err: polars::error::PolarsError) -> SpicyError {
+    SpicyError::EvalErr(err.to_string())
+}
+
+fn partition_shards(path: &Path) -> SpicyResult<Vec<PathBuf>> {
+    glob::glob(&format!("{}_*", path.display()))
+        .map_err(|err| SpicyError::Err(err.to_string()))?
+        .map(|path| path.map_err(|err| SpicyError::Err(err.to_string())))
+        .collect()
+}
+
+fn partition_shard_path(path: &Path, index: usize) -> PathBuf {
+    let mut filename = path
+        .file_name()
+        .expect("partition has a name")
+        .to_os_string();
+    filename.push(format!("_{index:04}"));
+    path.with_file_name(filename)
+}
+
+fn publish_partition_append(
+    mut tmp: tempfile::NamedTempFile,
+    path: &Path,
+    start: usize,
+) -> SpicyResult<()> {
+    sync_partition_file(tmp.as_file(), tmp.path())?;
+    for index in start..10000 {
+        let shard = partition_shard_path(path, index);
+        match tmp.persist_noclobber(&shard) {
+            Ok(file) => {
+                let table_path = path.parent().expect("partition path has a parent");
+                sync_partition_directory(table_path)?;
+                if let Some(parent) = table_path.parent() {
+                    sync_partition_directory(parent)?;
+                }
+                #[cfg(target_vendor = "apple")]
+                sync_partition_file(&file, &shard)?;
+                drop(file);
+                return Ok(());
+            }
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => tmp = err.file,
+            Err(err) => return Err(partition_io_error("publish partition", &shard, err.error)),
+        }
+    }
+    Err(SpicyError::Err(
+        "Exceed maximum sub partition number 9999".into(),
+    ))
+}
+
+// path, partition, table, batches, row group rows, overwrite, compression
+pub fn write_partition_batches(args: &[&SpicyObj]) -> SpicyResult<SpicyObj> {
+    let rows = usize::try_from(args[4].to_i64()?)
+        .map_err(|_| SpicyError::Err("row_group_rows must be positive".into()))?;
+    let compression = match args[6] {
+        SpicyObj::Null => None,
+        codec => Some(codec.str()?),
+    };
+    let mut writer = OrderedPartitionWriter::new(
+        args[0].str()?,
+        args[1],
+        args[2].str()?,
+        rows,
+        args[5].to_bool()?,
+        compression,
+    )?;
+    for batch in args[3].list()? {
+        writer.write_batch(batch.df()?.clone())?;
+    }
+    Ok(SpicyObj::I64(writer.finish()? as i64))
+}
+
 /// `write_partition_native` with optional parquet codec (`wparc`).
 ///
 /// On overwrite, sync the replacement before renaming it into the partition.
@@ -543,94 +894,12 @@ pub fn write_partition_native_full(
         .collect()
         .map_err(|e| SpicyError::EvalErr(e.to_string()))?;
 
-    let table_path = hdb_path.join(table_name);
-    if !table_path.exists() {
-        match fs::create_dir(&table_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(partition_io_error("create table directory", &table_path, e)),
-        }
-    }
-    let par_path = if table_path.is_dir() {
-        table_path.join(&par_str)
-    } else {
-        return Err(SpicyError::Err(format!(
-            "{} is not a directory",
-            table_path.display()
-        )));
-    };
-
-    let schema_path = table_path.join("schema");
-    let validate_schema = if schema_path.exists() {
-        true
-    } else {
-        let mut schema = partition_tempfile(&table_path)?;
-        util::write_parquet_to_file(
-            schema.as_file_mut(),
-            &df.clear(),
-            None,
-            ParquetCompression::default(),
-        )?;
-        sync_partition_file(schema.as_file(), schema.path())?;
-        match schema.persist_noclobber(&schema_path) {
-            Ok(file) => {
-                sync_partition_directory(&table_path)?;
-                if let Some(parent) = table_path.parent() {
-                    sync_partition_directory(parent)?;
-                }
-                #[cfg(target_vendor = "apple")]
-                sync_partition_file(&file, &schema_path)?;
-                #[cfg(not(target_vendor = "apple"))]
-                drop(file);
-                false
-            }
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => true,
-            Err(e) => return Err(partition_io_error("publish schema", &schema_path, e.error)),
-        }
-    };
-    if validate_schema {
-        let f = File::open(&schema_path).map_err(|e| SpicyError::Err(e.to_string()))?;
-        #[cfg(unix)]
-        if overwrite {
-            sync_partition_file(&f, &schema_path)?;
-        }
-        let schema_df = ParquetReader::new(f)
-            .finish()
-            .map_err(|e| SpicyError::Err(e.to_string()))?;
-        if !schema_df.get_column_names().eq(&df.get_column_names()) {
-            return Err(SpicyError::Err(format!(
-                "Column names mismatch:\n\
-                   - expected: {:?}\n\
-                   - got:      {:?}",
-                schema_df.get_column_names(),
-                df.get_column_names()
-            )));
-        }
-        let mut err_msg = String::new();
-        schema_df
-            .columns()
-            .iter()
-            .zip(df.columns().iter())
-            .for_each(|(col0, col1)| {
-                if col0.dtype() != col1.dtype() {
-                    err_msg.push_str(&format!(
-                        "Column '{}' has different data type: expected {:?}, got {:?}",
-                        col0.name(),
-                        col0.dtype(),
-                        col1.dtype()
-                    ));
-                }
-            });
-        if !err_msg.is_empty() {
-            return Err(SpicyError::Err(err_msg));
-        }
-    }
+    let table_path = partition_table_dir(&hdb_path, table_name)?;
+    let par_path = table_path.join(&par_str);
+    ensure_partition_schema(&table_path, &df, overwrite)?;
 
     let par_wild_path = format!("{}_*", par_path.display());
-    let existing_sub_parts: Vec<PathBuf> = glob::glob(&par_wild_path)
-        .map_err(|e| SpicyError::Err(e.to_string()))?
-        .map(|p| p.map_err(|e| SpicyError::Err(e.to_string())))
-        .collect::<SpicyResult<Vec<_>>>()?;
+    let existing_sub_parts = partition_shards(&par_path)?;
 
     // Overwrite: write tmp shard, rename into _0000, then drop other shards.
     // Never delete-first (crash window would leave an empty partition).
@@ -638,35 +907,7 @@ pub fn write_partition_native_full(
         let final_path = par_path.with_file_name(format!("{par_str}_0000"));
         let mut tmp = partition_tempfile(&table_path)?;
         let size = util::write_parquet_to_file(tmp.as_file_mut(), &df, row_group_size, codec)?;
-        sync_partition_file(tmp.as_file(), tmp.path())?;
-        let published = tmp
-            .persist(&final_path)
-            .map_err(|e| partition_io_error("publish partition", &final_path, e.error))?;
-        sync_partition_directory(&table_path)?;
-        // The table directory itself may have been created by this or an earlier write.
-        if let Some(parent) = table_path.parent() {
-            sync_partition_directory(parent)?;
-        }
-        #[cfg(target_vendor = "apple")]
-        sync_partition_file(&published, &final_path)?;
-        #[cfg(not(target_vendor = "apple"))]
-        drop(published);
-
-        let mut removed_shards = false;
-        for path in &existing_sub_parts {
-            if path != &final_path {
-                match fs::remove_file(path) {
-                    Ok(()) => removed_shards = true,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(partition_io_error("remove old shard", path, e)),
-                }
-            }
-        }
-        if removed_shards {
-            sync_partition_directory(&table_path)?;
-            #[cfg(target_vendor = "apple")]
-            sync_partition_file(&published, &final_path)?;
-        }
+        publish_partition_overwrite(tmp, &final_path, &existing_sub_parts)?;
         return Ok(SpicyObj::I64(size as i64));
     }
 

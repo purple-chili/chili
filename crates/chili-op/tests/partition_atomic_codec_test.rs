@@ -2,8 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chili_core::SpicyObj;
-use chili_op::{write_partition_native, write_partition_native_full};
+use chili_core::{EngineState, SpicyObj};
+use chili_op::{
+    BUILT_IN_FN, OrderedPartitionWriter, write_partition_native, write_partition_native_full,
+};
 use polars::prelude::*;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -63,6 +65,91 @@ fn read_value(hdb: &str, table: &str) -> i64 {
     let f = std::fs::File::open(&shard).expect("shard missing");
     let df = ParquetReader::new(f).finish().expect("parquet read failed");
     df.column("value").unwrap().i64().unwrap().get(0).unwrap()
+}
+
+#[test]
+fn ordered_batches_write_exact_groups_across_input_boundaries() {
+    let hdb = TempHdb::new();
+    let state = EngineState::initialize();
+    state.register_fn(&BUILT_IN_FN);
+    let mut batches = vec![];
+    for (shard, cuts) in [[3, 9, 13], [1, 12, 13]].into_iter().enumerate() {
+        let mut start = 0;
+        batches.clear();
+        for end in cuts {
+            let values = (start..end).collect::<Vec<i64>>();
+            batches.push(SpicyObj::DataFrame(df!("value" => values).unwrap()));
+            start = end;
+        }
+        let size = state
+            .fn_call_exact(
+                "wparcBatches",
+                &[
+                    &SpicyObj::String(hdb.path().into()),
+                    &SpicyObj::Date(DAY),
+                    &SpicyObj::Symbol("ordered".into()),
+                    &SpicyObj::MixedList(std::mem::take(&mut batches)),
+                    &SpicyObj::I64(5),
+                    &SpicyObj::Boolean(false),
+                    &SpicyObj::String("snappy".into()),
+                ],
+            )
+            .unwrap()
+            .to_i64()
+            .unwrap();
+        let path = partition_dir(hdb.path(), "ordered").join(format!("2026.01.01_{shard:04}"));
+        assert_eq!(size as u64, fs::metadata(&path).unwrap().len());
+        let mut file = fs::File::open(&path).unwrap();
+        let meta = polars_parquet::read::read_metadata(&mut file).unwrap();
+        let sizes: Vec<_> = meta
+            .row_groups
+            .iter()
+            .map(|group| group.num_rows())
+            .collect();
+        assert_eq!(sizes, [5, 5, 3]);
+        let roundtrip = ParquetReader::new(fs::File::open(path).unwrap())
+            .finish()
+            .unwrap();
+        assert_eq!(
+            roundtrip
+                .column("value")
+                .unwrap()
+                .i64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect::<Vec<_>>(),
+            (0..13).collect::<Vec<_>>(),
+        );
+        assert_eq!(roundtrip.column("date").unwrap().dtype(), &DataType::Date);
+    }
+    assert_eq!(shard_count(hdb.path(), "ordered"), 2);
+}
+
+#[test]
+fn failed_ordered_overwrite_keeps_the_committed_shard() {
+    let hdb = TempHdb::new();
+    let partition = SpicyObj::Date(DAY);
+    let mut writer =
+        OrderedPartitionWriter::new(hdb.path(), &partition, "quotes", 1, true, None).unwrap();
+    writer.write_batch(make_df(42)).unwrap();
+    writer.finish().unwrap();
+
+    let mut replacement =
+        OrderedPartitionWriter::new(hdb.path(), &partition, "quotes", 1, true, None).unwrap();
+    replacement.write_batch(make_df(99)).unwrap();
+    assert!(
+        replacement
+            .write_batch(df!("value" => ["wrong schema"]).unwrap())
+            .is_err()
+    );
+    assert!(replacement.finish().is_err());
+    assert_eq!(read_value(hdb.path(), "quotes"), 42);
+    assert_eq!(
+        fs::read_dir(partition_dir(hdb.path(), "quotes"))
+            .unwrap()
+            .count(),
+        2
+    );
 }
 
 fn partition_dir(hdb: &str, table: &str) -> PathBuf {

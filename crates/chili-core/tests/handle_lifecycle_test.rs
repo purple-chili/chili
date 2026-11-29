@@ -335,6 +335,72 @@ fn frames_read_after_a_local_close_are_not_evaluated() {
 }
 
 #[test]
+fn closing_during_pre_eval_drops_the_body_for_both_ipc_protocols() {
+    for (scheme, timeout_ms) in [("chili", 0), ("q", 0), ("chili", 10000), ("q", 10000)] {
+        let (server, port) = start_server();
+        server.set_eval_timeout_ms(timeout_ms);
+        let pause = Func::new_side_effect_built_in_fn(
+            Some(Box::new(|state, _, args| {
+                state.set_var("paused_handle", args[1].clone())?;
+                wait_for(|| state.get_var("resume_hook").is_ok());
+                Ok(args[2].clone())
+            })),
+            3,
+            "pause_hook",
+            &["user", "handle", "query"],
+        );
+        let body = Func::new_side_effect_built_in_fn(
+            Some(Box::new(|state, _, _| {
+                state.set_var("body_ran", SpicyObj::Null)?;
+                Ok(SpicyObj::Null)
+            })),
+            1,
+            "record_body",
+            &["arg"],
+        );
+        let close = Func::new_side_effect_built_in_fn(
+            Some(Box::new(|state, _, _| {
+                state.set_var("reader_done", SpicyObj::Null)?;
+                Ok(SpicyObj::Null)
+            })),
+            2,
+            "record_close",
+            &["user", "handle"],
+        );
+        server.set_var("pause_hook", SpicyObj::Fn(pause)).unwrap();
+        server.set_var("record_body", SpicyObj::Fn(body)).unwrap();
+        server.set_var("record_close", SpicyObj::Fn(close)).unwrap();
+        server.set_pre_eval_hook(Some("pause_hook".into()));
+        server.set_on_conn_close_hook(Some("record_close".into()));
+
+        let client = std::thread::spawn(move || {
+            let engine = EngineState::initialize();
+            let h = engine
+                .open_handle(&format!("{scheme}://127.0.0.1:{port}"), 0)
+                .unwrap()
+                .to_i64()
+                .unwrap();
+            let query = SpicyObj::MixedList(vec![
+                SpicyObj::Symbol("record_body".into()),
+                SpicyObj::I64(1),
+            ]);
+            assert!(engine.sync(&h, &query).is_err());
+        });
+        wait_for(|| server.get_var("paused_handle").is_ok());
+        let handle = server.get_var("paused_handle").unwrap().to_i64().unwrap();
+        server.close_handle(&handle).unwrap();
+        server.set_var("resume_hook", SpicyObj::Null).unwrap();
+        wait_for(|| server.get_var("reader_done").is_ok());
+        assert!(
+            server.get_var("body_ran").is_err(),
+            "{scheme}, timeout={timeout_ms}"
+        );
+        client.join().unwrap();
+        server.shutdown();
+    }
+}
+
+#[test]
 fn subscribing_on_a_non_outgoing_handle_keeps_the_handle() {
     let engine = Arc::new(EngineState::initialize());
     engine.set_arc_self(Arc::clone(&engine)).unwrap();

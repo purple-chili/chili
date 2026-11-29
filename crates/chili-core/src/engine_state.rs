@@ -722,37 +722,56 @@ impl EngineState {
         query: &SpicyObj,
         src: &str,
     ) -> SpicyResult<SpicyObj> {
-        let result = self.eval_with_pre_hook_inner(stack, query, src);
-        self.fire_post_eval_hook(stack, query, &result, src);
-        result
+        self.eval_with_pre_hook_if(stack, query, src, || true)
+            .expect("unconditional evaluation")
     }
 
-    fn eval_with_pre_hook_inner(
+    /// Admit the hook and query body separately. The hook may block or close its
+    /// own connection. Evaluate no user code while holding the handle map lock.
+    pub(crate) fn eval_with_pre_hook_if(
         &self,
         stack: &mut Stack,
         query: &SpicyObj,
         src: &str,
-    ) -> SpicyResult<SpicyObj> {
+        is_live: impl Fn() -> bool,
+    ) -> Option<SpicyResult<SpicyObj>> {
         let hook = self.pre_eval_hook.read().clone();
-        match hook {
-            Some(name) => {
-                let f = self.get_var(&name).map_err(|_| {
-                    SpicyError::EvalErr(format!("pre-eval hook '{}' is not defined", name))
-                })?;
-                if !matches!(f, SpicyObj::Fn(_)) {
-                    return Err(SpicyError::EvalErr(format!(
-                        "pre-eval hook '{}' is not a function",
-                        name
-                    )));
-                }
-                let user_obj = SpicyObj::Symbol(stack.user.clone());
-                let handle_obj = SpicyObj::I64(stack.h);
-                let args: Vec<&SpicyObj> = vec![&user_obj, &handle_obj, query];
-                let rewritten = crate::eval::eval_call(self, stack, &f, &args, &None, src)?;
-                self.eval(stack, &rewritten, src)
-            }
-            None => self.eval(stack, query, src),
+        let rewritten = match hook {
+            Some(name) if is_live() => self.rewrite_query(&name, stack, query, src).map(Some),
+            Some(_) => return None,
+            None => Ok(None),
+        };
+        if !is_live() {
+            return None;
         }
+        let result = match rewritten {
+            Ok(rewritten) => self.eval(stack, rewritten.as_ref().unwrap_or(query), src),
+            Err(err) => Err(err),
+        };
+        self.fire_post_eval_hook(stack, query, &result, src);
+        Some(result)
+    }
+
+    fn rewrite_query(
+        &self,
+        name: &str,
+        stack: &mut Stack,
+        query: &SpicyObj,
+        src: &str,
+    ) -> SpicyResult<SpicyObj> {
+        let f = self
+            .get_var(name)
+            .map_err(|_| SpicyError::EvalErr(format!("pre-eval hook '{}' is not defined", name)))?;
+        if !matches!(f, SpicyObj::Fn(_)) {
+            return Err(SpicyError::EvalErr(format!(
+                "pre-eval hook '{}' is not a function",
+                name
+            )));
+        }
+        let user_obj = SpicyObj::Symbol(stack.user.clone());
+        let handle_obj = SpicyObj::I64(stack.h);
+        let args: Vec<&SpicyObj> = vec![&user_obj, &handle_obj, query];
+        crate::eval::eval_call(self, stack, &f, &args, &None, src)
     }
 
     /// Atomically take the accumulated DataFrame for `id` and replace it with
@@ -3011,17 +3030,27 @@ impl EngineState {
     /// evaluated ahead of a parked one. Apply errors go to the bad-msg hook
     /// and do not stop the drain.
     pub fn release_held(&self, h: i64) -> SpicyResult<i64> {
-        let hold = {
+        let (hold, conn_id, _slot) = {
             let handles = self.handle.read();
-            handles.get(&h).and_then(|hd| hd.hold.clone())
+            handles.get(&h).and_then(|hd| {
+                hd.hold
+                    .as_ref()
+                    .map(|hold| (Arc::clone(hold), hd.conn_id, Arc::clone(&hd.slot)))
+            })
         }
         .ok_or_else(|| SpicyError::Err(format!("handle {} is not a holding subscriber", h)))?;
         let mut st = hold.lock();
         let frames = std::mem::take(&mut st.frames);
-        let n = frames.len() as i64;
+        let mut n = 0;
         for frame in frames {
             let mut stack = Stack::new(None, 0, h, &self.user);
-            if let Err(err) = self.eval_with_pre_hook(&mut stack, &frame, "") {
+            let Some(result) = self
+                .eval_with_pre_hook_if(&mut stack, &frame, "", || self.is_conn_live(h, conn_id))
+            else {
+                break;
+            };
+            n += 1;
+            if let Err(err) = result {
                 let msg = err.to_string();
                 error!("failed to apply held message on handle {}: {}", h, msg);
                 self.fire_on_bad_msg_hook(h, &msg, None);

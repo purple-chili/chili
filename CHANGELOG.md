@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.11] - 2026-11-29
+
+### Fixed
+
+- q and Chili IPC check connection ownership in the eval thread and again
+  after the pre-eval hook. Closing or shedding a connection drops query bodies
+  that have yet to pass this check. Bodies that have passed it can finish.
+
+### Added
+
+- `wparcBatches` and Python's `write_partitioned_df_batches` write ordered
+  batches into a date or year partition with exact Parquet row-group lengths.
+  Python accepts an iterable and consumes it incrementally.
+
 ## [0.11.10] - 2026-11-29
 
 ### Fixed

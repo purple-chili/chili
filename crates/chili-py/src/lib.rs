@@ -39,7 +39,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use chili_core::constant::{NS_IN_DAY, UNIX_EPOCH_DAY};
 use chili_core::{EngineState, SpicyObj, Stack};
-use chili_op::{BUILT_IN_FN, LOG_FN};
+use chili_op::{BUILT_IN_FN, LOG_FN, OrderedPartitionWriter};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use indexmap::IndexMap;
 use polars::frame::DataFrame;
@@ -730,6 +730,39 @@ impl PyEngineState {
         let args = args.iter().collect::<Vec<&SpicyObj>>();
         let obj = py.detach(move || map_spicy_error(self.inner.fn_call_exact(func, &args)));
         spicy_to_py(py, obj?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (batches, hdb_path, table, partition, row_group_rows, overwrite=false, compression=None))]
+    fn write_partition_batches(
+        &self,
+        py: Python<'_>,
+        batches: Bound<'_, PyAny>,
+        hdb_path: &str,
+        table: &str,
+        partition: Bound<'_, PyAny>,
+        row_group_rows: usize,
+        overwrite: bool,
+        compression: Option<&str>,
+    ) -> PyResult<u64> {
+        self.check_fork()?;
+        let partition = spicy_from_py_bound(&partition)?;
+        let batches = batches.try_iter()?;
+        let mut writer = py.detach(|| {
+            map_spicy_error(OrderedPartitionWriter::new(
+                hdb_path,
+                &partition,
+                table,
+                row_group_rows,
+                overwrite,
+                compression,
+            ))
+        })?;
+        for batch in batches {
+            let batch = batch?.extract::<PyDataFrame>()?;
+            py.detach(|| map_spicy_error(writer.write_batch(batch.into())))?;
+        }
+        py.detach(move || map_spicy_error(writer.finish()))
     }
 
     /// Send `query` on handle `h`: sync when `h > 0`, async when `h < 0`.
