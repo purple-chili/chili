@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.12] - 2026-11-29
+
+### Fixed
+
+- `.handle.release` raises an error with the processed and discarded frame
+  counts when a disconnect prevents it from applying buffered messages.
+
+### Clarified
+
+- IPC admits pre-eval hooks and query bodies separately. A pre-eval hook may
+  deny the request by raising an error. Once admitted, a hook or body can
+  finish after close. A body still needs a live connection after its hook.
+
 ## [0.11.11] - 2026-11-29
 
 ### Fixed

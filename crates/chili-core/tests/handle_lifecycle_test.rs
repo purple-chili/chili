@@ -401,6 +401,95 @@ fn closing_during_pre_eval_drops_the_body_for_both_ipc_protocols() {
 }
 
 #[test]
+fn release_reports_frames_discarded_before_and_during_disconnect() {
+    for close_during_release in [false, true] {
+        let (publisher, port) = start_server();
+        let subscriber = Arc::new(EngineState::initialize());
+        subscriber.set_arc_self(Arc::clone(&subscriber)).unwrap();
+        let record = Func::new_side_effect_built_in_fn(
+            Some(Box::new(|state, _, args| {
+                state.set_var("last_applied", args[0].clone())?;
+                Ok(SpicyObj::Null)
+            })),
+            1,
+            "record_held_frame",
+            &["frame"],
+        );
+        let hook = Func::new_side_effect_built_in_fn(
+            Some(Box::new(|state, _, args| {
+                let frame = args[2].list()?[1].to_i64()?;
+                state.set_var("last_hook_frame", SpicyObj::I64(frame))?;
+                if frame == 2 {
+                    state.disconnect_handle(&args[1].to_i64()?)?;
+                }
+                Ok(args[2].clone())
+            })),
+            3,
+            "before_held_frame",
+            &["user", "handle", "query"],
+        );
+        subscriber
+            .set_var("record_held_frame", SpicyObj::Fn(record))
+            .unwrap();
+        subscriber
+            .set_var("before_held_frame", SpicyObj::Fn(hook))
+            .unwrap();
+        subscriber.set_pre_eval_hook(Some("before_held_frame".into()));
+        let handle = subscriber
+            .open_handle(&format!("chili://127.0.0.1:{port}"), 0)
+            .unwrap()
+            .to_i64()
+            .unwrap();
+        let peer = incoming(&publisher);
+        subscriber.handle_publisher_ex(&handle, true).unwrap();
+        for value in 1..=5 {
+            let query = SpicyObj::MixedList(vec![
+                SpicyObj::Symbol("record_held_frame".into()),
+                SpicyObj::I64(value),
+            ]);
+            publisher.reply(&peer, &query).unwrap();
+        }
+        wait_for(|| subscriber.held_frame_count(handle) == 5);
+        if !close_during_release {
+            publisher.close_handle(&peer).unwrap();
+            wait_for(|| {
+                let handles = subscriber.list_handle().unwrap();
+                handles.column("conn_type").unwrap().str().unwrap().get(0) == Some("Disconnected")
+            });
+        }
+        let release = || subscriber.fn_call_exact(".handle.release", &[&SpicyObj::I64(handle)]);
+        let error = release().unwrap_err().to_string();
+        if close_during_release {
+            assert!(error.contains("processed 1, discarded 4"), "{error}");
+            assert_eq!(
+                subscriber
+                    .get_var("last_applied")
+                    .unwrap()
+                    .to_i64()
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                subscriber
+                    .get_var("last_hook_frame")
+                    .unwrap()
+                    .to_i64()
+                    .unwrap(),
+                2
+            );
+        } else {
+            assert!(error.contains("processed 0, discarded 5"), "{error}");
+            assert!(subscriber.get_var("last_applied").is_err());
+            assert!(subscriber.get_var("last_hook_frame").is_err());
+        }
+        assert_eq!(subscriber.held_frame_count(handle), 0);
+        assert_eq!(release().unwrap().to_i64().unwrap(), 0);
+        subscriber.shutdown();
+        publisher.shutdown();
+    }
+}
+
+#[test]
 fn subscribing_on_a_non_outgoing_handle_keeps_the_handle() {
     let engine = Arc::new(EngineState::initialize());
     engine.set_arc_self(Arc::clone(&engine)).unwrap();

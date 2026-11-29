@@ -3025,10 +3025,11 @@ impl EngineState {
     }
 
     /// Apply frames parked by a holding subscriber handle, in arrival order,
-    /// then switch it live. Returns the number of frames applied. The reader
+    /// then switch it live. Returns the number of frames processed. The reader
     /// thread waits on the hold mutex meanwhile, so no live frame can be
     /// evaluated ahead of a parked one. Apply errors go to the bad-msg hook
-    /// and do not stop the drain.
+    /// and do not stop the drain. If the connection closes before all frames
+    /// are admitted, discard the rest and report how many were discarded.
     pub fn release_held(&self, h: i64) -> SpicyResult<i64> {
         let (hold, conn_id, _slot) = {
             let handles = self.handle.read();
@@ -3041,7 +3042,8 @@ impl EngineState {
         .ok_or_else(|| SpicyError::Err(format!("handle {} is not a holding subscriber", h)))?;
         let mut st = hold.lock();
         let frames = std::mem::take(&mut st.frames);
-        let mut n = 0;
+        let total = frames.len();
+        let mut processed = 0;
         for frame in frames {
             let mut stack = Stack::new(None, 0, h, &self.user);
             let Some(result) = self
@@ -3049,7 +3051,7 @@ impl EngineState {
             else {
                 break;
             };
-            n += 1;
+            processed += 1;
             if let Err(err) = result {
                 let msg = err.to_string();
                 error!("failed to apply held message on handle {}: {}", h, msg);
@@ -3057,7 +3059,13 @@ impl EngineState {
             }
         }
         st.holding = false;
-        Ok(n)
+        if processed < total {
+            let discarded = total - processed;
+            return Err(SpicyError::Err(format!(
+                "handle {h} disconnected during held-frame release (processed {processed}, discarded {discarded})"
+            )));
+        }
+        Ok(processed as i64)
     }
 
     /// Frames currently parked for a holding handle (0 when not holding).

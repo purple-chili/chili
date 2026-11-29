@@ -138,6 +138,9 @@ class ChiliEngine:
         replaces the query, or a ``raise`` denies the request. Local ``eval`` is
         not gated.
 
+        An admitted hook can finish after the connection closes. The engine
+        checks the connection again before starting the query body.
+
         Args:
             name: Function ``(user; handle; query) -> query'`` already defined.
         """
