@@ -460,7 +460,7 @@ fn release_reports_frames_discarded_before_and_during_disconnect() {
         let release = || subscriber.fn_call_exact(".handle.release", &[&SpicyObj::I64(handle)]);
         let error = release().unwrap_err().to_string();
         if close_during_release {
-            assert!(error.contains("processed 1, discarded 4"), "{error}");
+            assert!(error.ends_with("(processed 1, discarded 4)"), "{error}");
             assert_eq!(
                 subscriber
                     .get_var("last_applied")
@@ -478,7 +478,7 @@ fn release_reports_frames_discarded_before_and_during_disconnect() {
                 2
             );
         } else {
-            assert!(error.contains("processed 0, discarded 5"), "{error}");
+            assert!(error.ends_with("(processed 0, discarded 5)"), "{error}");
             assert!(subscriber.get_var("last_applied").is_err());
             assert!(subscriber.get_var("last_hook_frame").is_err());
         }

@@ -7,7 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - `.handle.release` raises an error with the processed and discarded frame
-  counts when a disconnect prevents it from applying buffered messages.
+  counts when a disconnect prevents it from applying buffered messages. The
+  error message has the stable suffix `(processed N, discarded M)`, where
+  `N` and `M` are decimal frame counts.
 
 ### Clarified
 

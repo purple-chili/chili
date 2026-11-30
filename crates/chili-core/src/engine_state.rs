@@ -3061,6 +3061,7 @@ impl EngineState {
         st.holding = false;
         if processed < total {
             let discarded = total - processed;
+            // Preserve the documented count suffix for clients that read it.
             return Err(SpicyError::Err(format!(
                 "handle {h} disconnected during held-frame release (processed {processed}, discarded {discarded})"
             )));
