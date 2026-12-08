@@ -38,6 +38,7 @@ static GLOBAL: std::alloc::System = std::alloc::System;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use chili_core::constant::{NS_IN_DAY, UNIX_EPOCH_DAY};
+use chili_core::utils::guard_eval;
 use chili_core::{EngineState, SpicyObj, Stack};
 use chili_op::{BUILT_IN_FN, LOG_FN, OrderedPartitionWriter};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
@@ -395,7 +396,9 @@ impl PyEngineState {
         let obj = py.detach(move || {
             let mut stack = Stack::new(None, 0, 0, "");
             let args = SpicyObj::String(source.to_string());
-            map_spicy_error(self.inner.eval(&mut stack, &args, src_path))
+            map_spicy_error(guard_eval("Python eval", || {
+                self.inner.eval(&mut stack, &args, src_path)
+            }))
         });
         spicy_to_py(py, obj?)
     }
@@ -728,7 +731,11 @@ impl PyEngineState {
             .map(|a| spicy_from_py_bound(&a))
             .collect::<Result<Vec<SpicyObj>, PyErr>>()?;
         let args = args.iter().collect::<Vec<&SpicyObj>>();
-        let obj = py.detach(move || map_spicy_error(self.inner.fn_call_exact(func, &args)));
+        let obj = py.detach(move || {
+            map_spicy_error(guard_eval("Python fn_call", || {
+                self.inner.fn_call_exact(func, &args)
+            }))
+        });
         spicy_to_py(py, obj?)
     }
 
@@ -953,4 +960,44 @@ fn engine_state(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_class::<PyEngineState>()?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn python_eval_and_fn_call_translate_engine_panics() {
+    Python::initialize();
+    Python::attach(|py| {
+        let mut state = EngineState::initialize();
+        state.enable_pepper();
+        let function = chili_core::Func::new_built_in_fn(
+            Some(Box::new(|_| panic!("test evaluation panic"))),
+            1,
+            "panic_for_test",
+            &["arg"],
+        );
+        state
+            .set_var("panic_for_test", SpicyObj::Fn(function))
+            .unwrap();
+        let engine = PyEngineState {
+            inner: Arc::new(state),
+            init_pid: process::id(),
+        };
+        let errors = [
+            engine
+                .eval(py, "panic_for_test[1]", "panic.pep")
+                .unwrap_err(),
+            engine
+                .fn_call(py, "panic_for_test", PyList::new(py, [1]).unwrap())
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert!(err.is_instance_of::<ChiliEvalError>(py), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("eval panicked: test evaluation panic")
+            );
+        }
+        let result = engine.eval(py, "42", "panic.pep").unwrap();
+        assert_eq!(result.bind(py).extract::<i64>().unwrap(), 42);
+    });
 }

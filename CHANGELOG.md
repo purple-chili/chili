@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.13] - 2026-12-08
+
+### Fixed
+
+- Mounted Parquet queries read each selected shard's metadata and rows from
+  the same mapping, even if a writer atomically replaces the shard mid-query.
+  A mounted partition with no visible shards raises an error for equality,
+  list, and range queries.
+- Python `eval` and `fn_call` report unwinding Rust evaluation panics as
+  `ChiliEvalError`, a subclass of `ChiliError`.
+
 ## [0.11.12] - 2026-11-29
 
 ### Fixed

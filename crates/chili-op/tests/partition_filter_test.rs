@@ -151,6 +151,106 @@ fn equality_returns_matching_partition() {
     assert_eq!(df.height(), 2, "date=2024.01.03 must return 2 rows");
 }
 
+#[cfg(unix)]
+#[test]
+fn parquet_plan_reads_same_shards_after_atomic_replacement() {
+    let hdb = TempHdb::new();
+    let replacements = TempHdb::new();
+    let rows = 4096;
+    let before = df!(
+        "symbol" => vec!["AAPL"; rows],
+        "value" => (0..rows).map(|i| i as f64).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    for day in [D_2024_01_03, D_2024_01_04] {
+        write_partition_native(
+            hdb.path(),
+            &SpicyObj::Date(day),
+            "ohlcv",
+            &before,
+            &[],
+            false,
+            false,
+        )
+        .unwrap();
+        write_partition(replacements.path(), day, "AAPL", -1.0).unwrap();
+    }
+    let engine = make_engine();
+    engine.load_par_df(hdb.path()).unwrap();
+    let table = engine.get_par_df("ohlcv").unwrap();
+    let mut exact = table.scan_partition(D_2024_01_03).unwrap();
+    let mut range = table
+        .scan_partition_by_range(D_2024_01_03, D_2024_01_04)
+        .unwrap();
+    exact.collect_schema().unwrap();
+    range.collect_schema().unwrap();
+
+    for date in ["2024.01.03", "2024.01.04"] {
+        let shard = format!("ohlcv/{date}_0000");
+        let old = hdb.root.join(&shard);
+        let new = replacements.root.join(&shard);
+        assert!(fs::metadata(&new).unwrap().len() < fs::metadata(&old).unwrap().len());
+        fs::rename(new, old).unwrap();
+    }
+
+    let original = exact.collect().unwrap();
+    assert_eq!(original.height(), rows);
+    assert_eq!(
+        original.column("value").unwrap().f64().unwrap().max(),
+        Some((rows - 1) as f64)
+    );
+    assert_eq!(range.collect().unwrap().height(), 2 * rows);
+    let fresh = eval_query(
+        &engine,
+        "select from ohlcv where date within 2024.01.03 2024.01.04",
+    );
+    assert_eq!(fresh.height(), 2);
+    assert_eq!(
+        fresh.column("value").unwrap().f64().unwrap().min(),
+        Some(-1.0)
+    );
+}
+
+#[test]
+fn selection_errors_when_a_mounted_partition_loses_all_shards() {
+    let hdb = setup_hdb();
+    let engine = make_engine();
+    engine.load_par_df(hdb.path()).unwrap();
+    for shard in ["ohlcv/2024.01.03_0000", "ohlcv/2024.01.03_0001"] {
+        fs::remove_file(hdb.root.join(shard)).unwrap();
+    }
+    for query in [
+        "select from ohlcv where date=2024.01.03",
+        "select from ohlcv where date within 2024.01.02 2024.01.04",
+    ] {
+        let err = engine
+            .eval(
+                &mut Stack::default(),
+                &SpicyObj::String(query.to_owned()),
+                "test.pep",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no shards found for mounted partition") && err.contains("2024.01.03"),
+            "{err}"
+        );
+    }
+    let table = engine.get_par_df("ohlcv").unwrap();
+    let err = table
+        .scan_partitions(&[D_2024_01_02, D_2024_01_03, D_2024_01_04])
+        .err()
+        .expect("explicit list must report the missing mounted partition");
+    assert!(
+        err.to_string()
+            .contains("no shards found for mounted partition")
+    );
+    assert_eq!(
+        eval_query(&engine, "select from ohlcv where date=2024.01.06").height(),
+        0
+    );
+}
+
 #[test]
 fn equality_returns_matching_partition_for_every_date() {
     let hdb = setup_hdb();

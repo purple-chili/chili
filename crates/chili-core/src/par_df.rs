@@ -1,6 +1,9 @@
-use std::{fmt::Display, path::PathBuf, sync::Arc};
+use std::{fmt::Display, fs::File, path::PathBuf, sync::Arc};
 
-use polars::prelude::{DataFrame, IntoLazy, LazyFrame, PlRefPath, ScanArgsParquet};
+use polars::{
+    lazy::dsl::{ScanSourceRef, ScanSources},
+    prelude::{DataFrame, IntoLazy, LazyFrame, ScanArgsParquet},
+};
 use rayon::prelude::*;
 
 use crate::{SpicyError, SpicyObj, SpicyResult};
@@ -83,143 +86,94 @@ impl PartitionedDataFrame {
         if let Some(df) = &self.empty_schema {
             return Ok((**df).clone().lazy());
         }
-        let mut par_path = PathBuf::from(&self.path);
-        par_path.push(self.get_empty_schema());
-        LazyFrame::scan_parquet(
-            PlRefPath::new(par_path.to_str().unwrap_or_default()),
-            ScanArgsParquet::default(),
-        )
-        .map_err(|e| {
-            SpicyError::Err(format!(
-                "failed to scan empty schema for {}: {}",
-                self.name, e
-            ))
-        })
+        self.scan_files([PathBuf::from(&self.path).join(self.get_empty_schema())])
     }
 
     pub fn scan_partition(&self, par_num: i32) -> SpicyResult<LazyFrame> {
         if self.df_type == DFType::Single {
-            return LazyFrame::scan_parquet(
-                PlRefPath::new(PathBuf::from(&self.path).to_str().unwrap_or_default()),
-                ScanArgsParquet::default(),
-            )
-            .map_err(|e| SpicyError::Err(format!("failed to scan single {}: {}", self.name, e)));
+            return self.scan_files([PathBuf::from(&self.path)]);
         }
-        let mut par_path = PathBuf::from(&self.path);
-        let args = ScanArgsParquet::default();
-        let lazy_df = if self.pars.binary_search(&par_num).is_ok() {
-            par_path.push(self.get_par_glob(par_num));
-            LazyFrame::scan_parquet(PlRefPath::new(par_path.to_str().unwrap_or_default()), args)
-                .map_err(|e| {
-                    SpicyError::Err(format!("failed to scan partitioned {}: {}", self.name, e))
-                })?
-        } else {
-            self.empty_schema_lf()?
-        };
-        Ok(lazy_df)
+        self.scan_partitions(&[par_num])
     }
 
     pub fn scan_partitions(&self, par_nums: &[i32]) -> SpicyResult<LazyFrame> {
-        let args = ScanArgsParquet::default();
         let mut par_nums = par_nums.to_vec();
-        par_nums.sort();
+        par_nums.sort_unstable();
         par_nums.dedup();
-
-        // Proposal E: expand each partition's glob in parallel. We preserve
-        // input order by collecting `(par_num, Vec<PathBuf>)` and then
-        // flattening in the original sorted par_nums sequence, so downstream
-        // `scan_parquet_files` sees paths in deterministic order matching
-        // the pre-parallel implementation.
-        let per_par: Vec<Vec<PathBuf>> = par_nums
-            .par_iter()
-            .map(|par_num| {
-                if self.pars.binary_search(par_num).is_err() {
-                    return Ok(Vec::new());
-                }
-                let mut par_path = PathBuf::from(&self.path);
-                par_path.push(self.get_par_glob(*par_num));
-                let mut paths: Vec<PathBuf> = Vec::new();
-                match glob::glob(&par_path.to_string_lossy()) {
-                    Ok(iter) => {
-                        for entry in iter {
-                            match entry {
-                                Ok(path) => paths.push(path),
-                                Err(e) => eprintln!("{:?}", e),
-                            }
-                        }
-                        Ok(paths)
-                    }
-                    Err(e) => Err(SpicyError::EvalErr(e.to_string())),
-                }
-            })
-            .collect::<SpicyResult<Vec<_>>>()?;
-        let pars: Vec<PathBuf> = per_par.into_iter().flatten().collect();
-
-        let lazy_df = if !pars.is_empty() {
-            LazyFrame::scan_parquet_files(
-                pars.into_iter()
-                    .map(|p| PlRefPath::new(p.to_str().unwrap_or_default()))
-                    .collect(),
-                args,
-            )
-            .map_err(|e| SpicyError::EvalErr(e.to_string()))?
-        } else {
-            self.empty_schema_lf()?
-        };
-        Ok(lazy_df)
+        par_nums.retain(|num| self.pars.binary_search(num).is_ok());
+        self.scan_mounted_partitions(&par_nums)
     }
 
     pub fn scan_partition_by_range(&self, start_par: i32, end_par: i32) -> SpicyResult<LazyFrame> {
-        let args = ScanArgsParquet::default();
-        let start_index = match self.pars.binary_search(&start_par) {
-            Ok(i) => i,
-            Err(i) => i,
+        let start = match self.pars.binary_search(&start_par) {
+            Ok(i) | Err(i) => i,
         };
-        let mut end_index = match self.pars.binary_search(&end_par) {
+        let end = match self.pars.binary_search(&end_par) {
             Ok(i) => i + 1,
             Err(i) => i,
         };
-        end_index = end_index.min(self.pars.len());
-        let lazy_df = if start_index < end_index {
-            // Proposal E: parallel glob expansion over the requested range.
-            // Ordered-collect preserves path order (ascending partition) so
-            // `scan_parquet_files` receives files in the same sequence as
-            // the pre-parallel implementation.
-            let per_par: Vec<Vec<PathBuf>> = self.pars[start_index..end_index]
-                .par_iter()
-                .map(|par_num| {
-                    let mut par_path = PathBuf::from(&self.path);
-                    par_path.push(self.get_par_glob(*par_num));
-                    let mut paths: Vec<PathBuf> = Vec::new();
-                    match glob::glob(&par_path.to_string_lossy()) {
-                        Ok(iter) => {
-                            for entry in iter {
-                                match entry {
-                                    Ok(path) => paths.push(path),
-                                    Err(e) => eprintln!("{:?}", e),
-                                }
-                            }
-                            Ok(paths)
-                        }
-                        Err(e) => Err(SpicyError::Err(e.to_string())),
-                    }
-                })
-                .collect::<SpicyResult<Vec<_>>>()?;
-            let pars: Vec<PathBuf> = per_par.into_iter().flatten().collect();
+        if start >= end {
+            return self.empty_schema_lf();
+        }
+        self.scan_mounted_partitions(&self.pars[start..end])
+    }
 
-            LazyFrame::scan_parquet_files(
-                pars.into_iter()
-                    .map(|p| PlRefPath::new(p.to_str().unwrap_or_default()))
-                    .collect(),
-                args,
-            )
-            .map_err(|e| {
-                SpicyError::Err(format!("failed to scan partitioned {}: {}", self.name, e))
-            })?
-        } else {
-            self.empty_schema_lf()?
+    fn scan_mounted_partitions(&self, par_nums: &[i32]) -> SpicyResult<LazyFrame> {
+        if par_nums.is_empty() {
+            return self.empty_schema_lf();
+        }
+
+        // Each mounted date or year must contribute at least one shard. Keep
+        // partition order when flattening the parallel glob results.
+        let directory = PathBuf::from(glob::Pattern::escape(&self.path));
+        let paths: Vec<Vec<PathBuf>> = par_nums
+            .par_iter()
+            .map(|par_num| {
+                let pattern = directory.join(self.get_par_glob(*par_num));
+                let paths = glob::glob(&pattern.to_string_lossy())
+                    .map_err(|err| {
+                        SpicyError::EvalErr(format!("parquet: glob {}: {err}", pattern.display()))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| {
+                        SpicyError::EvalErr(format!("parquet: glob {}: {err}", pattern.display()))
+                    })?;
+                if paths.is_empty() {
+                    return Err(SpicyError::EvalErr(format!(
+                        "parquet: no shards found for mounted partition matching {}",
+                        pattern.display(),
+                    )));
+                }
+                Ok(paths)
+            })
+            .collect::<SpicyResult<_>>()?;
+
+        self.scan_files(paths.into_iter().flatten())
+    }
+
+    fn scan_files(&self, paths: impl IntoIterator<Item = PathBuf>) -> SpicyResult<LazyFrame> {
+        // The planner and streaming reader must use the same file version.
+        // Keep the mmap, so a rename can replace the pathname without
+        // changing the scan's bytes or keeping all the file descriptors open.
+        let buffers = paths
+            .into_iter()
+            .map(|path| {
+                let file = File::open(&path).map_err(|err| {
+                    SpicyError::EvalErr(format!("parquet: open {}: {err}", path.display()))
+                })?;
+                ScanSourceRef::File(&file).to_memslice().map_err(|err| {
+                    SpicyError::EvalErr(format!("parquet: map {}: {err}", path.display()))
+                })
+            })
+            .collect::<SpicyResult<Vec<_>>>()?;
+        // Chili's date and year columns come from the shard contents.
+        let mut args = ScanArgsParquet {
+            glob: false,
+            ..Default::default()
         };
-        Ok(lazy_df)
+        args.hive_options.enabled = Some(false);
+        LazyFrame::scan_parquet_sources(ScanSources::Buffers(buffers.into()), args)
+            .map_err(|err| SpicyError::EvalErr(format!("parquet: scan {}: {err}", self.name)))
     }
 }
 

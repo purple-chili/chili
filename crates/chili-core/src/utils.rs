@@ -946,6 +946,18 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Convert an unwinding evaluation panic into the normal engine error channel.
+pub fn guard_eval<T>(context: &str, eval: impl FnOnce() -> SpicyResult<T>) -> SpicyResult<T> {
+    match catch_unwind(AssertUnwindSafe(eval)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let msg = panic_payload_message(payload);
+            error!("{context} panicked: {msg}");
+            Err(SpicyError::EvalErr(format!("eval panicked: {msg}")))
+        }
+    }
+}
+
 /// Run inbound IPC eval, catching Rust panics so Sync still gets an error frame.
 fn eval_ipc_catch_panic(
     state: &EngineState,
@@ -955,17 +967,13 @@ fn eval_ipc_catch_panic(
     conn_id: Option<u64>,
 ) -> Option<SpicyResult<SpicyObj>> {
     let handle = stack.h;
-    match catch_unwind(AssertUnwindSafe(|| {
-        state.eval_with_pre_hook_if(stack, query, src, || {
+    match guard_eval("IPC eval", || {
+        Ok(state.eval_with_pre_hook_if(stack, query, src, || {
             conn_id.is_none_or(|id| state.is_conn_live(handle, id))
-        })
-    })) {
+        }))
+    }) {
         Ok(result) => result,
-        Err(payload) => {
-            let msg = panic_payload_message(payload);
-            error!("IPC eval panicked: {}", msg);
-            Some(Err(SpicyError::EvalErr(format!("eval panicked: {msg}"))))
-        }
+        Err(err) => Some(Err(err)),
     }
 }
 
