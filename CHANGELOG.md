@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.12.0] - 2026-12-13
+
+### Fixed
+
+- `rparquet` reads an explicit local file's metadata and rows from one mapping
+  during atomic replacement. Partition rechunking uses the same approach for
+  each input shard.
+
+### Validation
+
+- The Parquet fixes in 0.11.13 were validated on macOS ARM64 and Linux ARM64
+  with no panics, decoding errors, or incorrect results across 32,100 queries
+  during 29,250 atomic shard replacements. Five Linux queries raised
+  `ChiliEvalError` when a mounted partition temporarily had no visible shards.
+
 ## [0.11.13] - 2026-12-08
 
 ### Fixed

@@ -31,7 +31,7 @@ use polars::{
 use polars_parquet::write::ZstdLevel;
 use std::sync::LazyLock;
 
-use chili_core::{ArgType, SpicyError, SpicyObj, SpicyResult, validate_args};
+use chili_core::{ArgType, SpicyError, SpicyObj, SpicyResult, scan_mapped_parquet, validate_args};
 
 /// Cache `fs::canonicalize` results for HDB paths (invariant for process lifetime).
 static CANON_CACHE: LazyLock<RwLock<HashMap<String, PathBuf>>> =
@@ -201,11 +201,7 @@ pub fn read_parquet(args: &[&SpicyObj]) -> SpicyResult<SpicyObj> {
     if rechunk {
         args.rechunk = rechunk;
     }
-    let mut lazy_df = LazyFrame::scan_parquet(
-        PlRefPath::new(Path::new(file).to_str().unwrap_or_default()),
-        args,
-    )
-    .map_err(|e| SpicyError::EvalErr(e.to_string()))?;
+    let mut lazy_df = scan_parquet_input(file, args)?;
     if !columns.is_empty() {
         lazy_df = lazy_df.select(columns);
     }
@@ -213,6 +209,17 @@ pub fn read_parquet(args: &[&SpicyObj]) -> SpicyResult<SpicyObj> {
         .collect()
         .map_err(|e| SpicyError::EvalErr(e.to_string()))
         .map(SpicyObj::DataFrame)
+}
+
+fn scan_parquet_input(file: &str, args: ScanArgsParquet) -> SpicyResult<LazyFrame> {
+    let path = PlRefPath::new(file);
+    // Polars expands patterns and directories, infers Hive fields for
+    // directory scans, and handles URIs through its own path reader.
+    if path.has_scheme() || path.as_str().contains(['*', '?', '[']) || path.as_std_path().is_dir() {
+        LazyFrame::scan_parquet(path, args).map_err(parquet_error)
+    } else {
+        scan_mapped_parquet([path.as_std_path()], args, file)
+    }
 }
 
 // file path
@@ -898,7 +905,6 @@ pub fn write_partition_native_full(
     let par_path = table_path.join(&par_str);
     ensure_partition_schema(&table_path, &df, overwrite)?;
 
-    let par_wild_path = format!("{}_*", par_path.display());
     let existing_sub_parts = partition_shards(&par_path)?;
 
     // Overwrite: write tmp shard, rename into _0000, then drop other shards.
@@ -940,14 +946,19 @@ pub fn write_partition_native_full(
                 // share a file.
                 let final_path = format!("{}_0000", par_path.display());
                 let tmp_path = format!("{}.tmp_rechunk", par_path.display());
-                let args = ScanArgsParquet::default();
+                let mut merged = Vec::with_capacity(existing_sub_parts.len() + 1);
+                for shard in partition_shards(&par_path)? {
+                    let metadata = fs::metadata(&shard)
+                        .map_err(|err| partition_io_error("inspect shard", &shard, err))?;
+                    if !metadata.is_dir() && metadata.len() > 0 {
+                        merged.push(shard);
+                    }
+                }
+                merged.sort_unstable();
                 let file_format =
                     FileWriteFormat::Parquet(Arc::new(ParquetWriteOptions::default()));
-                let mut rechunk_lf = LazyFrame::scan_parquet(
-                    PlRefPath::new(Path::new(&par_wild_path).to_str().unwrap_or_default()),
-                    args,
-                )
-                .map_err(|e| SpicyError::EvalErr(e.to_string()))?;
+                let mut rechunk_lf =
+                    scan_mapped_parquet(&merged, ScanArgsParquet::default(), &par_str)?;
                 if !sort_columns.is_empty() {
                     rechunk_lf = rechunk_lf.sort(sort_columns.to_vec(), sort_options);
                 }
@@ -969,12 +980,8 @@ pub fn write_partition_native_full(
                         par_str, e
                     )));
                 }
-                // Snapshot the shards the merged file covers, rename it over
-                // `_0000` (atomic), then drop the others. Never delete-first.
-                let merged: Vec<PathBuf> = glob::glob(&par_wild_path)
-                    .map_err(|e| SpicyError::Err(e.to_string()))?
-                    .map(|p| p.map_err(|e| SpicyError::Err(e.to_string())))
-                    .collect::<SpicyResult<Vec<_>>>()?;
+                // Replace `_0000` atomically, then remove the other inputs
+                // that contributed to this merge.
                 fs::rename(&tmp_path, &final_path).map_err(|e| SpicyError::Err(e.to_string()))?;
                 for path in merged {
                     if path.to_string_lossy() != final_path {
@@ -1074,4 +1081,44 @@ pub fn exists(args: &[&SpicyObj]) -> SpicyResult<SpicyObj> {
             .try_exists()
             .map_err(|e| SpicyError::Err(e.to_string()))?,
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_parquet_scan_keeps_opened_file_during_atomic_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shard.parquet");
+        let replacement = dir.path().join("replacement.parquet");
+        let mut before = polars::df!("value" => (0i64..4096).collect::<Vec<_>>()).unwrap();
+        let mut after = polars::df!("value" => [-1i64]).unwrap();
+        ParquetWriter::new(File::create(&path).unwrap())
+            .finish(&mut before)
+            .unwrap();
+        ParquetWriter::new(File::create(&replacement).unwrap())
+            .finish(&mut after)
+            .unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > fs::metadata(&replacement).unwrap().len());
+
+        let args = ScanArgsParquet {
+            cache: false,
+            ..Default::default()
+        };
+        let mut scan = scan_parquet_input(path.to_str().unwrap(), args).unwrap();
+        scan.collect_schema().unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let snapshot = scan.collect().unwrap();
+        assert!(snapshot.equals(&before));
+
+        let fresh = read_parquet(&[
+            &SpicyObj::String(path.to_str().unwrap().to_owned()),
+            &SpicyObj::I64(0),
+            &SpicyObj::Boolean(false),
+            &SpicyObj::Null,
+        ])
+        .unwrap();
+        assert!(fresh.df().unwrap().equals(&after));
+    }
 }

@@ -1,4 +1,9 @@
-use std::{fmt::Display, fs::File, path::PathBuf, sync::Arc};
+use std::{
+    fmt::Display,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use polars::{
     lazy::dsl::{ScanSourceRef, ScanSources},
@@ -152,29 +157,33 @@ impl PartitionedDataFrame {
     }
 
     fn scan_files(&self, paths: impl IntoIterator<Item = PathBuf>) -> SpicyResult<LazyFrame> {
-        // The planner and streaming reader must use the same file version.
-        // Keep the mmap, so a rename can replace the pathname without
-        // changing the scan's bytes or keeping all the file descriptors open.
-        let buffers = paths
-            .into_iter()
-            .map(|path| {
-                let file = File::open(&path).map_err(|err| {
-                    SpicyError::EvalErr(format!("parquet: open {}: {err}", path.display()))
-                })?;
-                ScanSourceRef::File(&file).to_memslice().map_err(|err| {
-                    SpicyError::EvalErr(format!("parquet: map {}: {err}", path.display()))
-                })
-            })
-            .collect::<SpicyResult<Vec<_>>>()?;
-        // Chili's date and year columns come from the shard contents.
-        let mut args = ScanArgsParquet {
-            glob: false,
-            ..Default::default()
-        };
-        args.hive_options.enabled = Some(false);
-        LazyFrame::scan_parquet_sources(ScanSources::Buffers(buffers.into()), args)
-            .map_err(|err| SpicyError::EvalErr(format!("parquet: scan {}: {err}", self.name)))
+        scan_mapped_parquet(paths, ScanArgsParquet::default(), &self.name)
     }
+}
+
+/// Hold one mapping per local file so planning and execution read the same
+/// version when a writer publishes a complete replacement by atomic rename.
+pub fn scan_mapped_parquet(
+    paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    mut args: ScanArgsParquet,
+    source: &str,
+) -> SpicyResult<LazyFrame> {
+    let buffers = paths
+        .into_iter()
+        .map(|path| {
+            let path = path.as_ref();
+            let file = File::open(path).map_err(|err| {
+                SpicyError::EvalErr(format!("parquet: open {}: {err}", path.display()))
+            })?;
+            ScanSourceRef::File(&file).to_memslice().map_err(|err| {
+                SpicyError::EvalErr(format!("parquet: map {}: {err}", path.display()))
+            })
+        })
+        .collect::<SpicyResult<Vec<_>>>()?;
+    args.glob = false;
+    args.hive_options.enabled = Some(false);
+    LazyFrame::scan_parquet_sources(ScanSources::Buffers(buffers.into()), args)
+        .map_err(|err| SpicyError::EvalErr(format!("parquet: scan {source}: {err}")))
 }
 
 impl Display for PartitionedDataFrame {

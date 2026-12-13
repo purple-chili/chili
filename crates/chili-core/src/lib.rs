@@ -29,6 +29,7 @@ pub use eval::at;
 pub use func::{Func, FuncType};
 pub use job::{Job, get_local_now_ns};
 pub use obj::SpicyObj;
+pub use par_df::scan_mapped_parquet;
 pub use parser::parse;
 pub use stack::Stack;
 pub use utils::{
