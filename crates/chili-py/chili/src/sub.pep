@@ -39,14 +39,14 @@ upd: {[table; data] table upsert data; tick[this.h; 1]; };
   .handle.onDisconnected[h; `.sub.recover];
   info: h (`.tick.subscribe; topics);
   end: .sub.replayEnd[info];
-  (set) each info[2];
+  $[count topics; .sub.resetTable[info[2]; ] each topics; (set) each info[2]];
   full: (0 = count topics) | (count topics) = count key info[2];
   set[.sub.stateName[h]; (topics; `; (); info[0]; full)];
   // Read live frames into a local hold buffer while replaying up to the
   // bound, so the backlog of a slow replay sits here rather than in the
   // tickerplant's outbound queue. .handle.release applies it in order.
   .handle.holding[h];
-  replay[info[0]; 0; end; (); 1b; h];
+  replay[info[0]; 0; end; topics; 1b; h];
   .handle.release[h];
 };
 
@@ -61,10 +61,10 @@ upd: {[table; data] table upsert data; tick[this.h; 1]; };
   .handle.onDisconnected[h; `.sub.recover];
   info: h (`.tick.subscribeFiltered; topic; column; values);
   end: .sub.replayEnd[info];
-  (set) each info[2];
+  .sub.resetTable[info[2]; topic];
   set[.sub.stateName[h]; (enlist topic; column; values; info[0]; 0b)];
   .handle.holding[h];
-  replay[info[0]; 0; end; (); 1b; h];
+  replay[info[0]; 0; end; enlist topic; 1b; h];
   .handle.release[h];
 };
 

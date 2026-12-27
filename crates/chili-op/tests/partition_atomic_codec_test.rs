@@ -395,3 +395,42 @@ fn test_failed_rechunk_leaves_existing_shards_untouched() {
     );
     assert!(stray_files(hdb.path(), table).is_empty(), "temp file cleaned up");
 }
+
+#[test]
+fn append_only_publishes_complete_parquet_shards() {
+    let hdb = TempHdb::new();
+    let table = "visible";
+    let input = make_big_df();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for _ in 0..4 {
+                write_partition_native(
+                    hdb.path(),
+                    &SpicyObj::Date(DAY),
+                    table,
+                    &input,
+                    &[],
+                    false,
+                    false,
+                )
+                .unwrap();
+            }
+        });
+        let mut seen = 0;
+        loop {
+            let shard = partition_dir(hdb.path(), table).join(format!("2026.01.01_{seen:04}"));
+            if shard.exists() {
+                let mut file = fs::File::open(shard).unwrap();
+                let metadata = polars_parquet::read::read_metadata(&mut file).unwrap();
+                assert_eq!(metadata.num_rows, input.height());
+                seen += 1;
+            } else if writer.is_finished() {
+                break;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(shard_count(hdb.path(), table), 4);
+    });
+}

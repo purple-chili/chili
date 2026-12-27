@@ -10,7 +10,7 @@ on:
       sha:
         description: Commit SHA
         type: string
-      # Create the sdist and build the wheels, but do not publish to PyPI / GitHub.
+      # Build all wheels without publishing to PyPI.
       dry-run:
         description: Dry run
         type: boolean
@@ -20,7 +20,23 @@ permissions:
   contents: read
 
 jobs:
+  revision:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || inputs.sha || 'main' }}
+          persist-credentials: false
+      - id: commit
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Building $sha" >> "$GITHUB_STEP_SUMMARY"
+
   linux:
+    needs: revision
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
@@ -31,11 +47,13 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --manifest-path crates/chili-py/Cargo.toml
+          args: --release --locked --out dist --manifest-path crates/chili-py/Cargo.toml
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
           manylinux: 2_28
       - name: Check wheel TLS
@@ -47,6 +65,7 @@ jobs:
           path: dist
 
   musllinux:
+    needs: revision
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
@@ -57,11 +76,13 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --manifest-path crates/chili-py/Cargo.toml
+          args: --release --locked --out dist --manifest-path crates/chili-py/Cargo.toml
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
           manylinux: musllinux_1_2
       - name: Check wheel TLS
@@ -73,6 +94,7 @@ jobs:
           path: dist
 
   windows:
+    needs: revision
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
@@ -81,11 +103,13 @@ jobs:
             target: x64
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --profile windows --out dist --manifest-path crates/chili-py/Cargo.toml
+          args: --profile windows --locked --out dist --manifest-path crates/chili-py/Cargo.toml
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Upload wheels
         uses: actions/upload-artifact@v6
@@ -94,6 +118,7 @@ jobs:
           path: dist
 
   macos:
+    needs: revision
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
@@ -104,11 +129,13 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --manifest-path crates/chili-py/Cargo.toml
+          args: --release --locked --out dist --manifest-path crates/chili-py/Cargo.toml
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Upload wheels
         uses: actions/upload-artifact@v6
@@ -119,7 +146,9 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
+      (github.event_name == 'workflow_dispatch' && !inputs['dry-run'])
     needs: [linux, musllinux, windows, macos]
     permissions:
       # Use to sign the release artifacts

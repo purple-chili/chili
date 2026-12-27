@@ -20,8 +20,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    str::FromStr,
-    sync::{Arc, RwLock},
+    sync::Arc,
 };
 
 use polars::{
@@ -33,22 +32,8 @@ use std::sync::LazyLock;
 
 use chili_core::{ArgType, SpicyError, SpicyObj, SpicyResult, scan_mapped_parquet, validate_args};
 
-/// Cache `fs::canonicalize` results for HDB paths (invariant for process lifetime).
-static CANON_CACHE: LazyLock<RwLock<HashMap<String, PathBuf>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
-
-fn canon_cached(hdb_path: &str) -> SpicyResult<PathBuf> {
-    if let Ok(cache) = CANON_CACHE.read()
-        && let Some(p) = cache.get(hdb_path)
-    {
-        return Ok(p.clone());
-    }
-    // Slow path: canonicalize and insert.
-    let canon = fs::canonicalize(hdb_path).map_err(|e| SpicyError::Err(e.to_string()))?;
-    if let Ok(mut cache) = CANON_CACHE.write() {
-        cache.insert(hdb_path.to_string(), canon.clone());
-    }
-    Ok(canon)
+fn hdb_root(path: &str) -> SpicyResult<PathBuf> {
+    fs::canonicalize(path).map_err(|e| partition_io_error("resolve HDB", Path::new(path), e))
 }
 
 use crate::util;
@@ -427,34 +412,9 @@ fn sync_partition_file(file: &File, path: &Path) -> SpicyResult<()> {
         .map_err(|e| partition_io_error("sync", path, e))
 }
 
-#[cfg(unix)]
 fn sync_partition_directory(path: &Path) -> SpicyResult<()> {
-    let result = File::open(path).and_then(|directory| {
-        #[cfg(target_vendor = "apple")]
-        {
-            use std::os::fd::AsRawFd;
-            // Sync directory metadata with fsync; the file supplies the device flush.
-            loop {
-                // SAFETY: directory owns this descriptor for the duration of the call.
-                if unsafe { libc::fsync(directory.as_raw_fd()) } == 0 {
-                    break Ok(());
-                }
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    break Err(error);
-                }
-            }
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        directory.sync_all()
-    });
-    result.map_err(|e| partition_io_error("sync directory", path, e))
-}
-
-#[cfg(not(unix))]
-fn sync_partition_directory(_path: &Path) -> SpicyResult<()> {
-    // Directory fsync is available on the Unix storage path.
-    Ok(())
+    chili_core::utils::sync_directory(path)
+        .map_err(|e| partition_io_error("sync directory", path, e))
 }
 
 fn partition_table_dir(hdb_path: &Path, table_name: &str) -> SpicyResult<PathBuf> {
@@ -506,6 +466,9 @@ fn ensure_partition_schema(table_path: &Path, df: &DataFrame, overwrite: bool) -
     };
     if validate_schema {
         let f = File::open(&schema_path).map_err(|e| SpicyError::Err(e.to_string()))?;
+        #[cfg(windows)]
+        f.lock_shared()
+            .map_err(|e| partition_io_error("lock schema", &schema_path, e))?;
         #[cfg(unix)]
         if overwrite {
             sync_partition_file(&f, &schema_path)?;
@@ -539,6 +502,43 @@ fn ensure_partition_schema(table_path: &Path, df: &DataFrame, overwrite: bool) -
             });
         if !err_msg.is_empty() {
             return Err(SpicyError::Err(err_msg));
+        }
+    }
+    Ok(())
+}
+
+// The schema is immutable once published. Lock its stable inode only while
+// choosing and publishing shards, never while waiting on a batch iterator.
+fn lock_table(table: &Path) -> SpicyResult<File> {
+    let file = File::open(table.join("schema"))
+        .map_err(|e| partition_io_error("open schema", table, e))?;
+    file.lock()
+        .map_err(|e| partition_io_error("lock table", table, e))?;
+    Ok(file)
+}
+
+fn check_partition_column(df: &DataFrame, partition: &SpicyObj) -> SpicyResult<()> {
+    let (name, expected) = match partition {
+        SpicyObj::Date(day) => ("date", AnyValue::Date(*day)),
+        SpicyObj::I64(year) => ("year", AnyValue::Int64(*year)),
+        _ => return Ok(()),
+    };
+    if let Ok(column) = df.column(name) {
+        let matches = column.null_count() == 0
+            && match expected {
+                AnyValue::Date(day) => column
+                    .date()
+                    .is_ok_and(|v| v.physical().into_no_null_iter().all(|value| value == day)),
+                AnyValue::Int64(year) => column
+                    .i64()
+                    .is_ok_and(|v| v.into_no_null_iter().all(|value| value == year)),
+                _ => unreachable!(),
+            };
+        if !matches {
+            return Err(SpicyError::Err(format!(
+                "partition column '{name}' must contain only {partition} with type {:?}",
+                expected.dtype()
+            )));
         }
     }
     Ok(())
@@ -619,7 +619,7 @@ impl OrderedPartitionWriter {
             ));
         }
         let codec = util::parse_parquet_compression(compression)?;
-        let table_path = partition_table_dir(&canon_cached(hdb_path)?, table)?;
+        let table_path = partition_table_dir(&hdb_root(hdb_path)?, table)?;
         Ok(Self {
             partition: partition.clone(),
             path: table_path.join(partition.to_string()),
@@ -639,6 +639,7 @@ impl OrderedPartitionWriter {
     }
 
     fn write_batch_inner(&mut self, mut batch: DataFrame) -> SpicyResult<()> {
+        check_partition_column(&batch, &self.partition)?;
         let (name, value) = match self.partition {
             SpicyObj::Date(day) => ("date", Scalar::new(DataType::Date, AnyValue::Date(day))),
             SpicyObj::I64(year) => ("year", Scalar::new(DataType::Int64, AnyValue::Int64(year))),
@@ -700,25 +701,13 @@ impl OrderedPartitionWriter {
         drop(data.writer);
         let table_path = self.path.parent().expect("partition path has a parent");
         ensure_partition_schema(table_path, &data.schema, self.overwrite)?;
+        let _lock = lock_table(table_path)?;
         let existing = partition_shards(&self.path)?;
         if self.overwrite {
             let final_path = partition_shard_path(&self.path, 0);
             publish_partition_overwrite(self.tmp, &final_path, &existing)?;
         } else {
-            let start = existing
-                .iter()
-                .filter_map(|shard| {
-                    shard
-                        .file_name()?
-                        .to_str()?
-                        .rsplit_once('_')?
-                        .1
-                        .parse::<u16>()
-                        .ok()
-                })
-                .max()
-                .map_or(0, |index| usize::from(index) + 1);
-            publish_partition_append(self.tmp, &self.path, start)?;
+            publish_partition_append(self.tmp, &self.path, next_shard(&existing))?;
         }
         Ok(size)
     }
@@ -741,10 +730,28 @@ fn parquet_error(err: polars::error::PolarsError) -> SpicyError {
 }
 
 fn partition_shards(path: &Path) -> SpicyResult<Vec<PathBuf>> {
-    glob::glob(&format!("{}_*", path.display()))
-        .map_err(|err| SpicyError::Err(err.to_string()))?
-        .map(|path| path.map_err(|err| SpicyError::Err(err.to_string())))
-        .collect()
+    let prefix = format!("{}_", glob::Pattern::escape(&path.to_string_lossy()));
+    let mut shards = glob::glob(&format!("{prefix}*"))
+        .map_err(|e| SpicyError::Err(e.to_string()))?
+        .map(|entry| entry.map_err(|e| SpicyError::Err(e.to_string())))
+        .collect::<SpicyResult<Vec<_>>>()?;
+    shards.sort_unstable();
+    Ok(shards)
+}
+
+fn next_shard(shards: &[PathBuf]) -> usize {
+    shards
+        .iter()
+        .filter_map(|p| {
+            p.file_name()?
+                .to_str()?
+                .rsplit_once('_')?
+                .1
+                .parse::<u16>()
+                .ok()
+        })
+        .max()
+        .map_or(0, |index| usize::from(index) + 1)
 }
 
 fn partition_shard_path(path: &Path, index: usize) -> PathBuf {
@@ -825,7 +832,7 @@ pub fn write_partition_native_full(
 ) -> SpicyResult<SpicyObj> {
     let codec = util::parse_parquet_compression(compression)?;
     let sort_options = SortMultipleOptions::default();
-    let hdb_path = canon_cached(hdb_path)?;
+    let hdb_path = hdb_root(hdb_path)?;
 
     // Smaller row groups when sorted so parquet min/max stats enable pruning.
     let row_group_size: Option<usize> = if !sort_columns.is_empty() {
@@ -836,6 +843,7 @@ pub fn write_partition_native_full(
         None
     };
 
+    check_partition_column(df, partition)?;
     let mut column_names = df.get_column_names_owned();
     let mut lf = df.clone().lazy();
     if !sort_columns.is_empty() {
@@ -905,95 +913,45 @@ pub fn write_partition_native_full(
     let par_path = table_path.join(&par_str);
     ensure_partition_schema(&table_path, &df, overwrite)?;
 
-    let existing_sub_parts = partition_shards(&par_path)?;
-
-    // Overwrite: write tmp shard, rename into _0000, then drop other shards.
-    // Never delete-first (crash window would leave an empty partition).
+    let mut staged = partition_tempfile(&table_path)?;
+    let size =
+        util::write_parquet_to_file(staged.as_file_mut(), &df, row_group_size, codec.clone())?;
+    let _lock = lock_table(&table_path)?;
+    let existing = partition_shards(&par_path)?;
+    let final_path = partition_shard_path(&par_path, 0);
     if overwrite {
-        let final_path = par_path.with_file_name(format!("{par_str}_0000"));
-        let mut tmp = partition_tempfile(&table_path)?;
-        let size = util::write_parquet_to_file(tmp.as_file_mut(), &df, row_group_size, codec)?;
-        publish_partition_overwrite(tmp, &final_path, &existing_sub_parts)?;
-        return Ok(SpicyObj::I64(size as i64));
-    }
-
-    if existing_sub_parts.is_empty() {
-        let sub_par_path = format!("{}_0000", par_path.display());
-        util::write_parquet_to_filepath_full(&sub_par_path, &df, row_group_size, codec.clone())
-            .map(|size| SpicyObj::I64(size as i64))
+        publish_partition_overwrite(staged, &final_path, &existing)?;
+    } else if rechunk && !existing.is_empty() {
+        // Merge the unpublished input last. Failure leaves the committed set
+        // untouched, so retrying cannot duplicate a previously staged append.
+        let inputs = existing.iter().map(PathBuf::as_path).chain([staged.path()]);
+        let mut merged = scan_mapped_parquet(inputs, ScanArgsParquet::default(), &par_str)?;
+        if !sort_columns.is_empty() {
+            merged = merged.sort(sort_columns.to_vec(), sort_options);
+        }
+        let replacement = partition_tempfile(&table_path)?;
+        let options = ParquetWriteOptions {
+            compression: codec,
+            row_group_size,
+            ..Default::default()
+        };
+        merged
+            .sink(
+                SinkDestination::File {
+                    target: SinkTarget::Path(PlRefPath::new(
+                        replacement.path().to_string_lossy().as_ref(),
+                    )),
+                },
+                FileWriteFormat::Parquet(Arc::new(options)),
+                UnifiedSinkArgs::default(),
+            )
+            .and_then(|lf| lf.collect())
+            .map_err(parquet_error)?;
+        publish_partition_overwrite(replacement, &final_path, &existing)?;
     } else {
-        let mut par = existing_sub_parts.len();
-        let mut sub_par_path = format!("{}_{:04}", par_path.display(), par);
-        while PathBuf::from_str(&sub_par_path).unwrap().exists() && par < 10000 {
-            par += 1;
-            sub_par_path = format!("{}_{:04}", par_path.display(), par);
-        }
-        if par == 10000 {
-            Err(SpicyError::Err(
-                "Exceed maximum sub partition number 9999".to_string(),
-            ))
-        } else {
-            let size = util::write_parquet_to_filepath_full(
-                &sub_par_path,
-                &df,
-                row_group_size,
-                codec.clone(),
-            )?;
-            if rechunk {
-                // Same convention as the overwrite branch: a per-partition temp
-                // name with a dot after the date stem, so `{date}_*` never
-                // matches it and concurrent rechunks of other partitions do not
-                // share a file.
-                let final_path = format!("{}_0000", par_path.display());
-                let tmp_path = format!("{}.tmp_rechunk", par_path.display());
-                let mut merged = Vec::with_capacity(existing_sub_parts.len() + 1);
-                for shard in partition_shards(&par_path)? {
-                    let metadata = fs::metadata(&shard)
-                        .map_err(|err| partition_io_error("inspect shard", &shard, err))?;
-                    if !metadata.is_dir() && metadata.len() > 0 {
-                        merged.push(shard);
-                    }
-                }
-                merged.sort_unstable();
-                let file_format =
-                    FileWriteFormat::Parquet(Arc::new(ParquetWriteOptions::default()));
-                let mut rechunk_lf =
-                    scan_mapped_parquet(&merged, ScanArgsParquet::default(), &par_str)?;
-                if !sort_columns.is_empty() {
-                    rechunk_lf = rechunk_lf.sort(sort_columns.to_vec(), sort_options);
-                }
-                // The shards are only replaced once the merged file is fully
-                // written: a failed sink leaves the partition exactly as it was.
-                let sunk = rechunk_lf
-                    .sink(
-                        SinkDestination::File {
-                            target: SinkTarget::Path(PlRefPath::new(&tmp_path)),
-                        },
-                        file_format,
-                        UnifiedSinkArgs::default(),
-                    )
-                    .and_then(|lf| lf.collect());
-                if let Err(e) = sunk {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(SpicyError::EvalErr(format!(
-                        "rechunk of partition '{}' failed, shards left untouched: {}",
-                        par_str, e
-                    )));
-                }
-                // Replace `_0000` atomically, then remove the other inputs
-                // that contributed to this merge.
-                fs::rename(&tmp_path, &final_path).map_err(|e| SpicyError::Err(e.to_string()))?;
-                for path in merged {
-                    if path.to_string_lossy() != final_path {
-                        fs::remove_file(path).map_err(|e| SpicyError::Err(e.to_string()))?;
-                    }
-                }
-                Ok(SpicyObj::I64(size as i64))
-            } else {
-                Ok(SpicyObj::I64(size as i64))
-            }
-        }
+        publish_partition_append(staged, &par_path, next_shard(&existing))?;
     }
+    Ok(SpicyObj::I64(size as i64))
 }
 
 // file path, txt, append

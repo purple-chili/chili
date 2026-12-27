@@ -49,10 +49,9 @@ fn extract_partition_predicates(
     };
 
     let mut skip_indices: Vec<usize> = Vec::new();
-    let mut exact: Option<i32> = None;
     let mut range_start: Option<i32> = None;
     let mut range_end: Option<i32> = None;
-    let mut in_list: Option<Vec<i32>> = None;
+    let mut in_list: Option<std::collections::BTreeSet<i32>> = None;
 
     for (i, clause) in where_exp.iter().enumerate() {
         let (op_node, lhs, rhs) = match clause {
@@ -75,73 +74,68 @@ fn extract_partition_predicates(
                 )));
             }
         };
+        if !matches!(op_name, "=" | ">=" | ">" | "<=" | "<" | "within" | "in") {
+            continue;
+        }
         let par = eval_by_node(state, stack, rhs, src, None)?;
         match op_name {
             "=" => {
-                exact = Some(par.to_par_num()?);
+                let v = par.to_par_num()?;
+                range_start = Some(range_start.map_or(v, |s| s.max(v)));
+                range_end = Some(range_end.map_or(v, |e| e.min(v)));
                 skip_indices.push(i);
             }
             ">=" => {
-                let v = par.to_i64()? as i32;
+                let v = par.to_par_num()?;
                 range_start = Some(range_start.map_or(v, |s| s.max(v)));
                 skip_indices.push(i);
             }
             ">" => {
-                let v = (par.to_i64()? as i32).saturating_add(1);
+                let v = par.to_par_num()?.saturating_add(1);
                 range_start = Some(range_start.map_or(v, |s| s.max(v)));
                 skip_indices.push(i);
             }
             "<=" => {
-                let v = par.to_i64()? as i32;
+                let v = par.to_par_num()?;
                 range_end = Some(range_end.map_or(v, |e| e.min(v)));
                 skip_indices.push(i);
             }
             "<" => {
-                let v = (par.to_i64()? as i32).saturating_sub(1);
+                let v = par.to_par_num()?.saturating_sub(1);
                 range_end = Some(range_end.map_or(v, |e| e.min(v)));
                 skip_indices.push(i);
             }
             "within" => {
                 let pars = par.as_vec()?;
                 if pars.len() == 2 {
-                    let a = pars[0].to_i64()? as i32;
-                    let b = pars[1].to_i64()? as i32;
+                    let a = pars[0].to_par_num()?;
+                    let b = pars[1].to_par_num()?;
                     range_start = Some(range_start.map_or(a, |s| s.max(a)));
                     range_end = Some(range_end.map_or(b, |e| e.min(b)));
                     skip_indices.push(i);
                 }
             }
             "in" => {
-                let pars = par
+                let values = par
                     .as_vec()?
                     .iter()
-                    .map(|p| p.to_i64())
-                    .collect::<SpicyResult<Vec<_>>>()?;
-                in_list = Some(pars.into_iter().map(|p| p as i32).collect::<Vec<i32>>());
+                    .map(SpicyObj::to_par_num)
+                    .collect::<SpicyResult<std::collections::BTreeSet<_>>>()?;
+                if let Some(list) = &mut in_list {
+                    list.retain(|p| values.contains(p));
+                } else {
+                    in_list = Some(values);
+                }
                 skip_indices.push(i);
             }
-            _ => {
-                // Unrecognised op on partition column — leave as a row filter.
-                // Example: `where date <> 2024.01.03` (not supported for pruning).
-            }
+            _ => unreachable!(),
         }
     }
 
-    // Build the final partitions vector. Precedence: exact > in > range.
-    // Multiple exact predicates would be contradictory AND; we take the last.
-    // Combining `in` with range bounds is not supported — `in` wins.
-    let partitions = if let Some(x) = exact {
-        // If a range bound also exists and excludes x, produce an empty-range
-        // sentinel so the scan returns an empty frame.
-        let in_range = range_start.is_none_or(|s| x >= s) && range_end.is_none_or(|e| x <= e);
-        if in_range {
-            vec![x]
-        } else {
-            // start > end triggers the empty-schema branch of scan_partition_by_range
-            vec![1, 0]
-        }
-    } else if let Some(mut list) = in_list {
-        // Apply range bounds if any were also provided
+    // Each consumed predicate is an AND constraint. An equality constrains
+    // both ends, so conflicting equalities naturally produce an empty range.
+    let partitions = if let Some(values) = in_list {
+        let mut list: Vec<_> = values.into_iter().collect();
         if let Some(s) = range_start {
             list.retain(|v| *v >= s);
         }
@@ -159,7 +153,10 @@ fn extract_partition_predicates(
             list
         }
     } else if range_start.is_some() || range_end.is_some() {
-        vec![range_start.unwrap_or(0), range_end.unwrap_or(i32::MAX)]
+        vec![
+            range_start.unwrap_or(i32::MIN),
+            range_end.unwrap_or(i32::MAX),
+        ]
     } else {
         vec![]
     };
@@ -330,10 +327,15 @@ pub fn eval_fn_query(
             SpicyError::EvalErr(format!("limited expression must be a number, {}", e))
         })?;
 
+        let count = u32::try_from(limited_num.unsigned_abs()).map_err(|_| {
+            SpicyError::EvalErr(format!(
+                "query limit {limited_num} exceeds the supported row count"
+            ))
+        })?;
         if limited_num > 0 {
-            lf = lf.limit(limited_num as u32);
+            lf = lf.limit(count);
         } else if limited_num < 0 {
-            lf = lf.tail(limited_num.unsigned_abs() as u32);
+            lf = lf.tail(count);
         }
     } else if *query_op == QueryOp::Update {
         let op_expr = if !group_by_exprs.is_empty() {

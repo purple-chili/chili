@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     env,
     fmt::Display,
-    fs::{self, DirEntry, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     net::{TcpListener, TcpStream},
     num::NonZeroUsize,
@@ -258,12 +258,66 @@ impl Drop for ImportGuard<'_> {
     }
 }
 
+#[derive(Default)]
+struct StopSignal {
+    stopped: Mutex<bool>,
+    changed: parking_lot::Condvar,
+}
+
+impl StopSignal {
+    fn wait(&self, timeout: Duration) -> bool {
+        let mut stopped = self.stopped.lock();
+        if !*stopped {
+            self.changed.wait_for(&mut stopped, timeout);
+        }
+        *stopped
+    }
+}
+
+struct Worker {
+    signal: Arc<StopSignal>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    fn spawn(
+        name: &str,
+        run: impl FnOnce(Arc<StopSignal>) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let signal = Arc::new(StopSignal::default());
+        let worker = signal.clone();
+        let handle = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || run(worker))?;
+        Ok(Self {
+            signal,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop(&self) {
+        *self.signal.stopped.lock() = true;
+        self.signal.changed.notify_all();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(handle) = self.handle.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct EngineState {
     debug: bool,
     vars: Arc<RwLock<crate::variables::Variables>>,
     auto_compaction: crate::auto_compaction::AutoCompaction,
     par_df: RwLock<HashMap<String, PartitionedDataFrame>>,
-    source: RwLock<Vec<(String, String)>>,
+    source: RwLock<indexmap::IndexSet<(String, String)>>,
     /// Import state keyed by stable source ID, separate from diagnostic sources.
     imports: Mutex<HashMap<usize, ImportStatus>>,
     // handle number, rw, is_local, version, ipc type
@@ -271,12 +325,8 @@ pub struct EngineState {
     tick_count: RwLock<Vec<i64>>,
     job: RwLock<IndexMap<i64, Job>>,
     topic_map: RwLock<HashMap<String, Vec<Subscriber>>>,
-    arc_self: RwLock<Option<Arc<Self>>>,
-    /// Proposal D — LRU parse cache. Keyed on (path, source) so the same
-    /// source under different IPC handles or REPL/IPC contexts produces
-    /// distinct entries (the cached AST embeds source positions referencing
-    /// the original source_id, which is preserved by NOT calling set_source
-    /// on a cache hit).
+    arc_self: RwLock<Weak<Self>>,
+    /// Bounded cache keyed by both language path and source text.
     #[allow(clippy::type_complexity)]
     parse_cache: Mutex<LruCache<(String, String), Arc<Vec<AstNode>>>>,
     user: String,
@@ -321,10 +371,9 @@ pub struct EngineState {
     subscriber_queue_grace_ms: std::sync::atomic::AtomicI64,
     /// Wall-clock limit for inbound IPC eval (`0` = disabled).
     eval_timeout_ms: std::sync::atomic::AtomicI64,
-    /// Listening socket retained so `stop_tcp_listener` / `shutdown` can close it.
-    tcp_listener: Mutex<Option<TcpListener>>,
-    /// Accept loop checks this and exits when true.
-    listener_stopping: std::sync::atomic::AtomicBool,
+    tcp_listener: Mutex<Option<Worker>>,
+    scheduler: Mutex<Option<Worker>>,
+    memory_monitor: Mutex<Option<Worker>>,
     /// Serializes `lpt` (log-write + publish + tick) so tickerplant fan-in
     /// keeps log order, broadcast order, and `tick[0]` in lockstep.
     lpt_lock: Mutex<()>,
@@ -367,7 +416,7 @@ impl EngineState {
             env::set_var("POLARS_FMT_MAX_ROWS", "50");
             env::set_var("POLARS_FMT_MAX_COLS", "16");
         };
-        let source = vec![("".to_owned(), "".to_owned())];
+        let source = indexmap::IndexSet::from([("".to_owned(), "".to_owned())]);
         let mut vars = HashMap::new();
         for (k, v) in SIDE_EFFECT_FN.iter() {
             vars.insert(k.to_owned(), SpicyObj::Fn(v.clone()));
@@ -388,7 +437,7 @@ impl EngineState {
             tick_count: RwLock::new(vec![0i64; MAX_HANDLE_NUM]),
             job: RwLock::new(IndexMap::new()),
             topic_map: RwLock::new(HashMap::new()),
-            arc_self: RwLock::new(None),
+            arc_self: RwLock::new(Weak::new()),
             parse_cache: Mutex::new(LruCache::new(
                 NonZeroUsize::new(PARSE_CACHE_CAPACITY).unwrap(),
             )),
@@ -409,7 +458,8 @@ impl EngineState {
             subscriber_queue_grace_ms: std::sync::atomic::AtomicI64::new(0),
             eval_timeout_ms: std::sync::atomic::AtomicI64::new(0),
             tcp_listener: Mutex::new(None),
-            listener_stopping: std::sync::atomic::AtomicBool::new(false),
+            scheduler: Mutex::new(None),
+            memory_monitor: Mutex::new(None),
             lpt_lock: Mutex::new(()),
             pending_frames: Mutex::new(HashMap::new()),
             next_conn_id: std::sync::atomic::AtomicU64::new(1),
@@ -472,18 +522,25 @@ impl EngineState {
 
     pub fn set_arc_self(&self, arc: Arc<Self>) -> SpicyResult<()> {
         let mut arc_self = self.arc_self.write();
-        *arc_self = Some(arc);
+        *arc_self = Arc::downgrade(&arc);
         Ok(())
     }
 
-    /// Stop the TCP listener (if any) and force-close all IPC handles.
+    /// Stop background workers and the TCP listener and close all IPC handles.
     ///
     /// After this returns the listen port is released and the engine no longer
     /// accepts or serves connections. Idempotent.
     pub fn shutdown(&self) {
-        self.auto_compaction.shutdown();
+        let mut scheduler = self.scheduler.lock();
+        if let Some(worker) = scheduler.as_ref() {
+            worker.stop();
+        }
+        self.memory_monitor.lock().take();
         self.stop_tcp_listener();
+        // Interrupt pending socket I/O before waiting for a running job.
         self.disconnect_all_handles();
+        scheduler.take();
+        self.auto_compaction.shutdown();
     }
 
     /// Close the TCP listener and stop the accept loop. Idempotent.
@@ -491,9 +548,9 @@ impl EngineState {
     /// Does not clear engine vars or tear down non-listener state. Existing
     /// connections are left alone — use [`shutdown`] to drop those too.
     pub fn stop_tcp_listener(&self) {
-        self.listener_stopping
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = self.tcp_listener.lock().take();
+        // Serialize replacement through the join. Each loop owns its socket.
+        let mut listener = self.tcp_listener.lock();
+        drop(listener.take());
     }
 
     /// Force-close every handle (shutdown streams, clear the map). Idempotent.
@@ -1349,6 +1406,27 @@ impl EngineState {
         }
     }
 
+    /// Seed the application counter from the count observed by the locked writer.
+    pub(crate) fn open_tick_log(&self, path: &str) -> SpicyResult<SpicyObj> {
+        let _gate = self.lpt_lock.lock();
+        let (writer, kind, count) = utils::prepare_writer(path, true)?;
+        let uri = format!("file://{path}");
+        let handle = self.register_handle(
+            Some(writer),
+            &uri,
+            &uri,
+            false,
+            IpcType::Chili,
+            kind,
+            0,
+            count,
+            None,
+            None,
+        )?;
+        self.set_tick_count(0, count)?;
+        Ok(SpicyObj::I64(handle.number))
+    }
+
     pub fn open_handle(&self, uri: &str, h: i64) -> SpicyResult<SpicyObj> {
         let (uri, reconnect) = if h > 0 {
             let handles = self.handle.read();
@@ -1561,7 +1639,7 @@ impl EngineState {
                 // file without the magic header). Lock order matches `lpt`:
                 // lpt_lock → handle → rw → tick_count.
                 let _gate = self.lpt_lock.lock();
-                let (rw, conn_type, msg_count) = utils::prepare_file_writer(path)?;
+                let (rw, conn_type, msg_count) = utils::prepare_writer(path, also_tick.is_some())?;
                 let idx = *handle_num as usize;
                 if *handle_num < 0 || idx >= MAX_HANDLE_NUM {
                     return Err(SpicyError::HandleOutOfRangeErr(*handle_num, MAX_HANDLE_NUM));
@@ -1900,12 +1978,10 @@ impl EngineState {
                 frames: Vec::new(),
             }))
         });
-        let arc_self = self
-            .arc_self
-            .read()
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or_else(|| SpicyError::Err("engine has no shared reference (arc_self)".into()))?;
+        let arc_self =
+            self.arc_self.read().upgrade().ok_or_else(|| {
+                SpicyError::Err("engine has no shared reference (arc_self)".into())
+            })?;
         let mut handles = self.handle.write();
         // Validate before removing: every error below must leave the handle
         // (a tick log, an inbound client, a live subscription) in the map.
@@ -3116,40 +3192,23 @@ impl EngineState {
     pub fn get_source(&self, index: usize) -> SpicyResult<(String, String)> {
         let source = self.source.read();
         Ok(source
-            .get(index)
+            .get_index(index)
             .cloned()
             .unwrap_or(("".to_owned(), "".to_owned())))
     }
 
     pub fn set_source(&self, path: &str, src: &str) -> SpicyResult<usize> {
-        // Idempotent: if (path, src) already exists in the source registry,
-        // return the existing source_id rather than appending a duplicate.
-        // Required for parse cache concurrency correctness — without this,
-        // two threads racing on the same uncached query both append to the
-        // source vec, producing distinct source_ids for identical content
-        // and bloating the source registry under concurrent Python load.
-        // O(n) scan is fine because the registry is small (typically <1000
-        // entries) and writes are off the hot path.
-        let mut source = self.source.write();
-        if let Some(idx) = source.iter().position(|(p, s)| p == path && s == src) {
-            return Ok(idx);
-        }
-        source.push((path.to_owned(), src.to_owned()));
-        Ok(source.len() - 1)
+        // Only explicitly registered sources and imports need durable ids.
+        Ok(self
+            .source
+            .write()
+            .insert_full((path.to_owned(), src.to_owned()))
+            .0)
     }
 
     pub fn parse(&self, path: &str, source: &str) -> Result<Vec<AstNode>, SpicyError> {
-        // Look up by (path, source). On cache hit, return a clone of the
-        // cached AST WITHOUT calling set_source (the cached AST already
-        // embeds source positions for the original source_id, which is
-        // still alive in self.source — sources are append-only so once
-        // assigned a source_id is valid for the lifetime of the engine).
-        //
-        // Double-check pattern: probe under the lock, miss → drop lock,
-        // do the slow parse outside the lock, then re-acquire to insert.
-        // This avoids holding the parse_cache mutex across the chumsky
-        // parse call (which can be milliseconds long for big queries).
-
+        // Transient queries borrow their source during eval. Retained functions
+        // own their bodies, so evicting a cached AST cannot invalidate a trace.
         let cache_key = (path.to_string(), source.to_string());
 
         // Fast path: cache hit
@@ -3161,22 +3220,14 @@ impl EngineState {
         }
         // (lock dropped here)
 
-        // Slow path: parse and insert
-        let source_id = if !path.is_empty() {
-            self.set_source(path, source).unwrap()
+        let language_path = if !path.is_empty() {
+            path
+        } else if self.repl_lang == Language::Chili {
+            "repl.chi"
         } else {
-            0
+            "repl.pep"
         };
-        let parsed = if path.is_empty() {
-            let path = if self.repl_lang == Language::Chili {
-                "repl.chi"
-            } else {
-                "repl.pep"
-            };
-            parse(source, source_id, path)?
-        } else {
-            parse(source, source_id, path)?
-        };
+        let parsed = parse(source, 0, language_path)?;
 
         let arc = Arc::new(parsed.clone());
         {
@@ -3553,7 +3604,7 @@ impl EngineState {
         // digit (partition data). Intermediate directory names are joined
         // with '.' to form the qualified table name, e.g.
         //   /path/sub1/table → sub1.table
-        let root = PathBuf::from(path);
+        let root = fs::canonicalize(path).map_err(|e| SpicyError::OsErr(e.to_string()))?;
         let mut entries: Vec<(PathBuf, String, bool)> = Vec::new();
         Self::collect_table_entries(&root, &[], &mut entries)?;
 
@@ -3583,7 +3634,7 @@ impl EngineState {
     /// For each child of `dir`:
     /// - **File** → emitted as a single-file table with the qualified name.
     /// - **Directory containing partition files** (files whose name starts
-    ///   with a digit, e.g. `2024.01.01_data` or `2025_01`) → emitted as a
+    ///   with a date or year and an underscore, e.g. `2024.01.01_data` or `2025_01`) → emitted as a
     ///   partitioned table entry for `build_par_df_entry`.
     /// - **Directory without partition files** → treated as a namespace;
     ///   its name is appended to `prefix` and we recurse.
@@ -3611,6 +3662,9 @@ impl EngineState {
 
         for (child_path, child_name, is_file) in children {
             if is_file {
+                if child_name.starts_with(".chili-partition-") || child_name == "schema" {
+                    continue;
+                }
                 // Single-file table.
                 let qualified_name = Self::build_qualified_name(prefix, &child_name);
                 out.push((child_path, qualified_name, true));
@@ -3640,18 +3694,35 @@ impl EngineState {
         }
     }
 
-    /// Return `true` if `dir` contains at least one file whose name starts
-    /// with an ASCII digit (i.e. a partition file like `2024.01.01_data` or
-    /// `2025_01`).
-    fn dir_has_partition_files(dir: &PathBuf) -> bool {
-        match fs::read_dir(dir) {
-            Ok(entries) => entries.filter_map(|e| e.ok()).any(|entry| {
-                let is_file = entry.metadata().ok().map(|m| m.is_file()).unwrap_or(false);
-                let name = entry.file_name().to_string_lossy().to_string();
-                is_file && name.chars().next().is_some_and(|c| c.is_ascii_digit())
-            }),
-            Err(_) => false,
+    // Determine partition type from the stem, never the length of a sidecar
+    // or a concurrently staged file. Older tables also use two-digit suffixes.
+    fn shard_key(name: &str) -> Option<(DFType, i32)> {
+        let (stem, suffix) = name.split_once('_')?;
+        if suffix.is_empty() {
+            return None;
         }
+        match stem.len() {
+            4 if stem.bytes().all(|c| c.is_ascii_digit()) => {
+                let year = stem.parse().ok()?;
+                (1000..=3999)
+                    .contains(&year)
+                    .then_some((DFType::ByYear, year))
+            }
+            10 => match SpicyObj::parse_date(stem).ok()? {
+                SpicyObj::Date(day) => Some((DFType::ByDate, day)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn dir_has_partition_files(dir: &Path) -> bool {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                Self::shard_key(&entry.file_name().to_string_lossy()).is_some()
+                    && entry.metadata().is_ok_and(|m| m.is_file())
+            })
+        })
     }
 
     /// Build a single `PartitionedDataFrame` entry for one top-level entry
@@ -3687,84 +3758,21 @@ impl EngineState {
                 return None;
             }
         };
-        let files: Vec<DirEntry> = dir
-            .into_iter()
-            .flatten()
-            .filter(|p| p.metadata().is_ok() && p.metadata().unwrap().is_file())
-            .collect();
-        let filename_len = files.iter().map(|f| f.file_name().len()).max().unwrap_or(0);
-        if filename_len == 0 {
-            error!(
-                "skip partitioned dataframe '{}' because no files found",
-                table_name
-            );
-            return None;
-        }
-        let df_type = if filename_len >= 13 {
-            DFType::ByDate
-        } else {
-            DFType::ByYear
-        };
-
-        info!(
-            "loading dataframe '{}' partitioned by '{}'...",
-            table_name, df_type
-        );
-
-        let mut par_vec: Vec<i32> = Vec::new();
-        for p in &files {
-            let file_name = p.file_name().to_string_lossy().to_string();
-            if file_name == "schema" {
-                continue;
+        let mut keys = dir.flatten().filter_map(|entry| {
+            let key = Self::shard_key(&entry.file_name().to_string_lossy())?;
+            entry.metadata().ok()?.is_file().then_some(key)
+        });
+        let (df_type, first) = keys.next()?;
+        let mut par_vec = vec![first];
+        for (kind, key) in keys {
+            if kind != df_type {
+                error!("mixed date and year shards in {:?}", table_path);
+                return None;
             }
-            if df_type == DFType::ByDate {
-                if file_name.len() < 13 {
-                    error!(
-                        "partitioned by date shall match filename(0000.00.00_*), skip {:?}..",
-                        p.file_name()
-                    );
-                    continue;
-                }
-                let date = SpicyObj::parse_date(&file_name[..10]);
-                match date {
-                    Ok(d) => {
-                        let d = d.to_i64().unwrap();
-                        if d > 3999 && !par_vec.contains(&(d as i32)) {
-                            par_vec.push(d as i32)
-                        }
-                    }
-                    Err(e) => eprintln!("{}", e),
-                }
-            } else {
-                if file_name.len() < 7 {
-                    error!(
-                        "partitioned by year shall match filename(0000_00), skip {:?}..",
-                        p.file_name()
-                    );
-                    continue;
-                }
-                let year = file_name[..4].parse::<i32>();
-                match year {
-                    Ok(y) => {
-                        if y <= 3999 && !par_vec.contains(&y) {
-                            par_vec.push(y)
-                        }
-                    }
-                    Err(e) => {
-                        error!("failed to parse '{}' - err {}", file_name, e)
-                    }
-                }
-            }
+            par_vec.push(key);
         }
-        if par_vec.is_empty() {
-            return None;
-        }
-        // `fs::read_dir` yields entries in filesystem-dependent order
-        // (unsorted on macOS APFS and many Linux FSes). `PartitionedDataFrame`
-        // uses `slice::binary_search` for scan_partition / scan_partition_by_range,
-        // which has undefined behavior on unsorted input. Sort here so
-        // partition lookups are deterministic.
         par_vec.sort_unstable();
+        par_vec.dedup();
 
         // Proposal J: read the schema sentinel parquet file once at load
         // time and cache it as an empty DataFrame. Queries that hit a
@@ -4331,56 +4339,64 @@ impl EngineState {
         }
     }
 
-    /// Store `listener` and spawn the accept loop on a clone. Resets the stop flag.
     pub fn install_tcp_listener(
         self: &Arc<Self>,
         listener: TcpListener,
         users: Vec<String>,
     ) -> SpicyResult<()> {
-        let accept_listener = listener.try_clone().map_err(|e| {
-            SpicyError::OsErr(format!("tcp listener try_clone failed - {}", e))
-        })?;
-        self.listener_stopping
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        *self.tcp_listener.lock() = Some(listener);
-        let state = Arc::clone(self);
-        thread::spawn(move || {
-            state.run_accept_loop(accept_listener, users);
-        });
+        self.start_listener(listener, users, None)
+    }
+
+    fn start_listener(
+        self: &Arc<Self>,
+        listener: TcpListener,
+        users: Vec<String>,
+        done: Option<std::sync::mpsc::Sender<()>>,
+    ) -> SpicyResult<()> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| SpicyError::OsErr(e.to_string()))?;
+        let mut slot = self.tcp_listener.lock();
+        drop(slot.take());
+        let weak = Arc::downgrade(self);
+        *slot = Some(
+            Worker::spawn("chili-listener", move |signal| {
+                Self::accept_connections(weak, listener, users, signal);
+                drop(done);
+            })
+            .map_err(|e| SpicyError::OsErr(format!("start listener: {e}")))?,
+        );
         Ok(())
     }
 
-    /// Accept incoming connections until [`stop_tcp_listener`] / [`shutdown`].
+    /// Blocking variant for callers which already own a listener thread.
     pub fn run_accept_loop(self: &Arc<Self>, listener: TcpListener, users: Vec<String>) {
-        if let Err(e) = listener.set_nonblocking(true) {
-            error!("tcp listener set_nonblocking failed: {}", e);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Err(e) = self.start_listener(listener, users, Some(tx)) {
+            error!("could not start listener: {e}");
             return;
         }
+        let _ = rx.recv();
+    }
+
+    fn accept_connections(
+        state: Weak<Self>,
+        listener: TcpListener,
+        users: Vec<String>,
+        signal: Arc<StopSignal>,
+    ) {
         let users = Arc::new(users);
-        loop {
-            if self
-                .listener_stopping
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                info!("tcp listener stopped");
-                break;
-            }
+        while !*signal.stopped.lock() {
             let stream = match listener.accept() {
                 Ok((s, _)) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    if self
-                        .listener_stopping
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    {
+                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                        warn!("accept failed, skipping: {e}");
+                    }
+                    if signal.wait(Duration::from_millis(20)) {
                         break;
                     }
-                    warn!("accept failed, skipping: {}", e);
-                    thread::sleep(Duration::from_millis(20));
                     continue;
                 }
             };
@@ -4391,17 +4407,25 @@ impl EngineState {
             }
             // Authenticate on the connection's own thread: a client that
             // connects and sends nothing must not stall the accept loop.
-            let state_tcp = Arc::clone(self);
+            let Some(state_tcp) = state.upgrade() else {
+                break;
+            };
             let users = Arc::clone(&users);
-            thread::spawn(move || state_tcp.serve_connection(stream, &users));
+            let signal = signal.clone();
+            thread::spawn(move || state_tcp.serve_connection(stream, &users, &signal));
         }
     }
 
     /// Handshake, register and serve one accepted connection. Runs on the
     /// connection's own thread for its whole life.
-    fn serve_connection(self: &Arc<Self>, mut stream: TcpStream, users: &[String]) {
-    let state_tcp = Arc::clone(self);
-    let auth_info = state_tcp.validate_auth_token(&mut stream, users);
+    fn serve_connection(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        users: &[String],
+        signal: &StopSignal,
+    ) {
+        let state_tcp = Arc::clone(self);
+        let auth_info = state_tcp.validate_auth_token(&mut stream, users);
         if !auth_info.is_authenticated {
             info!(
                 "{}@{} failed to authenticate, disconnecting...",
@@ -4462,6 +4486,12 @@ impl EngineState {
         };
         // Always keep a dup for force-close on shutdown / stop.
         let shutdown_dup = stream.try_clone().ok();
+        // A handshake accepted by a retired listener must not install a
+        // connection after shutdown has already disconnected all handles.
+        let stopped = signal.stopped.lock();
+        if *stopped {
+            return;
+        }
         let registration = match state_tcp.register_handle(
             Some(Box::new(cloned_stream)),
             &peer_addr,
@@ -4481,6 +4511,7 @@ impl EngineState {
                 return;
             }
         };
+        drop(stopped);
         if auth_info.version <= 6 {
             let mut stream = Box::new(stream);
             utils::handle_registered_q_conn(
@@ -4510,15 +4541,24 @@ impl EngineState {
         if self.interval == 0 {
             return;
         }
-        let state = Arc::clone(self);
-        let interval = self.interval;
-        thread::spawn(move || {
-            loop {
-                debug!("executing jobs");
-                state.execute_jobs();
-                thread::sleep(Duration::from_millis(interval));
+        let mut slot = self.scheduler.lock();
+        if slot.is_some() {
+            return;
+        }
+        let state = Arc::downgrade(self);
+        let interval = Duration::from_millis(self.interval);
+        *slot = Worker::spawn("chili-scheduler", move |signal| {
+            while !*signal.stopped.lock() {
+                let Some(engine) = state.upgrade() else { break };
+                engine.execute_jobs();
+                drop(engine);
+                if signal.wait(interval) {
+                    break;
+                }
             }
-        });
+        })
+        .map_err(|err| error!("could not start scheduler worker: {err}"))
+        .ok();
     }
 
     /// Spawn a background thread that monitors process memory usage
@@ -4533,7 +4573,11 @@ impl EngineState {
         }
         let memory_limit = self.memory_limit;
         let pid = sysinfo::get_current_pid().expect("Failed to get current pid");
-        thread::spawn(move || {
+        let mut slot = self.memory_monitor.lock();
+        if slot.is_some() {
+            return;
+        }
+        *slot = Worker::spawn("chili-memory", move |signal| {
             let mut sys = match sysinfo::System::new() {
                 Ok(sys) => sys,
                 Err(err) => {
@@ -4548,6 +4592,9 @@ impl EngineState {
                     let memory_usage_mb = proc.memory() as f64 / 1_048_576.0;
                     if memory_usage_mb > memory_limit {
                         if is_over_limit {
+                            if *signal.stopped.lock() {
+                                return;
+                            }
                             eprintln!(
                                 "memory usage {:>6.2} MB exceeded limit {:>6.2} MB, exiting",
                                 memory_usage_mb, memory_limit
@@ -4573,9 +4620,11 @@ impl EngineState {
                     warn!("Process {:?} not found, stopping memory limit check", pid);
                     break;
                 }
-                thread::sleep(Duration::from_secs(3));
+                if signal.wait(Duration::from_secs(3)) {
+                    break;
+                }
             }
-        });
+        }).map_err(|err| error!("could not start memory worker: {err}")).ok();
     }
 }
 

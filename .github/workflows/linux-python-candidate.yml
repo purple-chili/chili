@@ -25,7 +25,6 @@ jobs:
       - name: Prepare Python 3.14 test environment
         run: |
           uv venv --python 3.14
-          uv pip install 'polars==1.39.3' pytest 'pytest-xdist==3.8.0'
       - name: Build candidate wheel
         uses: PyO3/maturin-action@v1
         with:
@@ -40,8 +39,19 @@ jobs:
           name: linux-${{ matrix.platform.target }}-python-candidate
           path: dist/*.whl
           if-no-files-found: error
-      - name: Install candidate
-        run: uv pip install dist/*.whl
+      - name: Install wheel in a clean environment and collect a native lazy query
+        run: |
+          uv pip install dist/*.whl
+          .venv/bin/python - <<'PYTHON'
+          from chili import ChiliEngine
+          import polars as pl
+          engine = ChiliEngine(pepper=True, lazy=True)
+          engine.set_var("t", pl.DataFrame({"x": [1, 2, 3]}))
+          assert engine.eval("select x from t where x>1", lazy=True).collect().rows() == [(2,), (3,)]
+          engine.shutdown()
+          PYTHON
+      - name: Prepare tests with the minimum supported Polars version
+        run: uv pip install 'polars==1.39.3' pytest 'pytest-xdist==3.8.0'
       - name: Test late import before loading the rest of the suite
         run: uv run --no-sync python -m pytest -q crates/chili-py/tests/test_late_import_tls.py
       - name: Test native extension with eight workers

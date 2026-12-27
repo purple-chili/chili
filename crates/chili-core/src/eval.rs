@@ -658,7 +658,12 @@ pub fn eval_call(
                                 &e.to_string(),
                             )))
                         } else if p.source_id == 0 {
-                            Err(SpicyError::Err(trace(src, "", p.pos, &e.to_string())))
+                            Err(SpicyError::Err(trace(
+                                src,
+                                stack.src_path.as_deref().unwrap_or(""),
+                                p.pos,
+                                &e.to_string(),
+                            )))
                         } else {
                             let (path, src) = state.get_source(p.source_id).unwrap();
                             Err(SpicyError::Err(trace(&src, &path, p.pos, &e.to_string())))

@@ -87,6 +87,12 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if !(0..=65535).contains(&args.port) {
+        return Err("port must be between 1 and 65535, or 0 to disable IPC".into());
+    }
+    if args.headless && args.port == 0 && args.interval == 0 {
+        return Err("--headless requires --port or a positive scheduler --interval".into());
+    }
 
     let log_level = log::LevelFilter::from_str(&args.log_level.to_lowercase())
         .unwrap_or(log::LevelFilter::Info);
@@ -228,13 +234,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     arc_state.set_arc_self(Arc::clone(&arc_state)).unwrap();
 
     if args.port > 0 {
-        let state_tcp = Arc::clone(&arc_state);
-        let port = args.port;
-        let remote = args.remote;
-        let users = args.users.clone();
-        thread::spawn(move || {
-            state_tcp.start_tcp_listener(port, remote, users);
-        });
+        let listener = EngineState::bind_tcp_listener(args.port, args.remote)?;
+        arc_state.install_tcp_listener(listener, args.users.clone())?;
     }
 
     if let Some(ref src) = args.src
@@ -250,10 +251,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     arc_state.start_memory_monitor();
 
     if is_headless {
-        info!(
-            "headless mode: REPL disabled, IPC server active on port {}",
-            args.port
-        );
+        if args.port > 0 {
+            info!("headless mode: IPC server active on port {}", args.port);
+        } else {
+            info!("headless mode: scheduler active, IPC disabled");
+        }
         // Park the main thread indefinitely; the IPC server thread handles all traffic.
         // A process supervisor (systemd, supervisord) can send SIGTERM to stop.
         // Loop to guard against spurious wakeups from thread::park().

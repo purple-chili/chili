@@ -451,7 +451,8 @@ impl SpicyObj {
     pub fn to_par_num(&self) -> Result<i32, SpicyError> {
         match self {
             SpicyObj::I32(v) => Ok(*v),
-            SpicyObj::I64(v) => Ok(*v as i32),
+            SpicyObj::I64(v) => i32::try_from(*v)
+                .map_err(|_| SpicyError::EvalErr(format!("partition value {v} is out of range"))),
             SpicyObj::Date(v) => Ok(*v),
             _ => Err(SpicyError::Err(format!(
                 "'{}' is not valid partition",
@@ -1283,11 +1284,12 @@ impl SpicyObj {
         } else {
             0
         };
-        Ok(SpicyObj::Duration(if is_neg {
-            day * NS_IN_DAY - nano
-        } else {
-            day * NS_IN_DAY + nano
-        }))
+        day.checked_mul(NS_IN_DAY)
+            .and_then(|ns| ns.checked_add(if is_neg { -nano } else { nano }))
+            .map(SpicyObj::Duration)
+            .ok_or_else(|| {
+                SpicyError::ParserErr(format!("duration out of nanosecond range: {duration}"))
+            })
     }
 
     pub fn parse_datetime(datetime: &str) -> SpicyResult<SpicyObj> {
@@ -1302,9 +1304,13 @@ impl SpicyObj {
 
     pub fn parse_timestamp(datetime: &str) -> SpicyResult<SpicyObj> {
         match chrono::NaiveDateTime::parse_from_str(datetime, "%Y.%m.%dD%H:%M:%S%.f") {
-            Ok(d) => Ok(SpicyObj::Timestamp(
-                d.and_utc().timestamp_nanos_opt().unwrap_or(0),
-            )),
+            Ok(d) => d
+                .and_utc()
+                .timestamp_nanos_opt()
+                .map(SpicyObj::Timestamp)
+                .ok_or_else(|| {
+                    SpicyError::ParserErr(format!("timestamp out of nanosecond range: {datetime}"))
+                }),
             Err(_) => Err(SpicyError::ParserErr(format!(
                 "Not a valid datetime, {}",
                 datetime

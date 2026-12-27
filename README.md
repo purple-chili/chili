@@ -46,6 +46,10 @@ cargo build --release --bin chili
 pip install chili-sauce
 ```
 
+The bindings require Python 3.10 or newer and install `polars>=1.39.3,<2`.
+See the [Python guide](crates/chili-py/README.md) for lazy queries and engine
+shutdown.
+
 ## Quick Start
 
 Launch the REPL:
@@ -63,6 +67,28 @@ Evaluate a script:
 ```bash
 chili script.chi
 ```
+
+For a headless IPC server, use `chili --headless --port 18000`. The process
+reports readiness after binding the port. For a scheduler without IPC, use
+a positive polling interval in milliseconds, such as
+`chili jobs.pep --pepper --headless --interval 250`. Headless startup fails
+if both the port and interval are zero.
+
+## Partition writes and tickerplant recovery
+
+Partition writers resolve the root on each write, stage complete shards, and
+serialize publication per table. Appends preserve concurrent writes. Overwrite
+replaces the partition, so coordinate it with producers. A reader that opens
+multiple shards during a merge or overwrite can observe different generations.
+If a partition column is present, all rows must match the key, with Polars
+`Date` for `date` and `Int64` for `year`. The writer adds a missing column.
+
+Use `.broker.openLog[path]` in Pepper to open a tickerplant log and initialize
+counter zero under the writer lock. A missing plain log can be restored from
+`<path>.gz`. Startup preserves the archive and needs room for the plain copy.
+Use `.broker.validateSeqStrict` for read-only inspection. The repair operation
+`.broker.validateSeq` requires exclusive access. A partial subscription initializes
+and replays its own topics. Row filters apply to live updates.
 
 ## Architecture
 

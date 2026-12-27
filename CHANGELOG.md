@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.12.1] - 2026-12-27
+
+### Fixed
+
+- Tickerplants lock logs before repair and seed the counter from the locked
+  handle. When only a gzip archive remains, startup restores a writable plain
+  log and preserves the archive. Partial subscriptions initialize and replay
+  only their requested topics.
+- Partition writers stage complete Parquet shards, coordinate publication
+  across writers, resolve relative paths at write time and treat brackets
+  literally. Existing partition columns must have the right type and contain
+  only the requested key, including in every ordered batch.
+- Mounts recognize date and year shard names during staging and include
+  historical dates. Partition pruning intersects all equality, membership
+  and range predicates. Oversized limits and out-of-range nanosecond timestamps
+  and durations raise errors.
+- Shutdown stops pending jobs, the memory monitor, compaction and the listener.
+  Stopped ports can be rebound immediately. Transient queries no longer grow
+  the persistent source registry after cache eviction.
+- The Python wheel installs `polars>=1.39.3,<2`. Native lazy results defer
+  execution without exchanging version-specific query plans. `query_plan`
+  consistently uses Pepper syntax. Writer return values are documented in bytes.
+- Headless CLI startup requires a listener or scheduler and reports IPC
+  readiness only after binding. Both wheel release workflows honor manual
+  dry runs and build every platform from the same resolved revision.
+
 ## [0.12.0] - 2026-12-13
 
 ### Fixed

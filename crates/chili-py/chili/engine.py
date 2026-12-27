@@ -10,6 +10,23 @@ import polars as pl
 from .engine_state import EngineState  # type: ignore
 
 
+def _lazy_from_native(query: Any, empty: pl.DataFrame) -> pl.LazyFrame:
+    """Defer Rust execution and exchange only frames across Polars versions."""
+    from polars.io.plugins import register_io_source
+
+    def read(with_columns, predicate, n_rows, batch_size):
+        frame = query.collect()
+        if predicate is not None:
+            frame = frame.filter(predicate)
+        if n_rows is not None:
+            frame = frame.head(n_rows)
+        if with_columns is not None:
+            frame = frame.select(with_columns)
+        yield frame
+
+    return register_io_source(read, schema=empty.schema, validate_schema=True)
+
+
 class ChiliEngine:
     """High-level Python interface to the Chili evaluation engine.
 
@@ -70,6 +87,8 @@ class ChiliEngine:
         if src_path is None:
             src_path = "repl.chi" if self.is_repl_use_chili_syntax() else "repl.pep"
         res = self.engine.eval(source, src_path)
+        if not lazy and isinstance(res, pl.LazyFrame):
+            return res.collect()
         if lazy and isinstance(res, pl.DataFrame):
             return res.lazy()
         return res
@@ -336,7 +355,9 @@ class ChiliEngine:
         return self.engine.get_source(index)
 
     def shutdown(self):
-        """Stop the TCP listener (if any) and force-close all IPC handles.
+        """Stop the scheduler, memory monitor, compaction, and IPC listener.
+
+        Pending jobs are cancelled and all IPC handles are closed.
 
         After this returns the listen port is free to re-bind and the engine
         no longer accepts or serves connections. Idempotent.
@@ -438,16 +459,20 @@ class ChiliEngine:
         rechunk: bool = False,
         overwrite: bool = False,
     ) -> int:
-        """Write a DataFrame as a date-partitioned Parquet table.
+        """Write a DataFrame to a date or year partition.
+
+        The writer adds the partition column when absent. An existing
+        ``date`` (Polars Date) or ``year`` (Int64) column must contain
+        the requested key in every row, without nulls.
 
         Args:
             df: The data to write.
             hdb_path: Root directory of the partitioned database.
-            table: Table name (sub-directory under each date partition).
-            date: Partition date — accepts ``datetime.date`` directly or
-                  a ``"YYYY.MM.DD"`` string.
+            table: Name of the table directory under the database root.
+            date: A ``datetime.date``, a ``"YYYY.MM.DD"`` string, or an
+                integer year from 1000 to 3999.
             sort_columns: Optional columns to sort by before writing.
-            rechunk: Re-chunk the data into a single contiguous allocation.
+            rechunk: Merge the incoming data with existing shards on append.
             overwrite: If ``True``, sync the replacement shard before renaming it
                 into place. On Unix, also sync the directory entries before returning.
 
@@ -458,7 +483,7 @@ class ChiliEngine:
             :meth:`write_partitioned_df_custom` for a per-call compression codec.
 
         Returns:
-            The number of rows written.
+            The encoded size of the incoming shard in bytes.
         """
         from datetime import date as _date_t
         from datetime import datetime as _dt_t
@@ -496,7 +521,7 @@ class ChiliEngine:
         overwrite: bool = False,
         compression: Optional[str] = None,
     ) -> int:
-        """Write a date-partitioned Parquet table with customized write options.
+        """Write a date or year partition with customized write options.
 
         Same as :meth:`write_partitioned_df`, plus:
 
@@ -505,7 +530,7 @@ class ChiliEngine:
                 ``"snappy"``); ``None`` keeps the default (**zstd**).
 
         Returns:
-            The number of rows written.
+            The encoded size of the incoming shard in bytes.
         """
         from datetime import date as _date_t
         from datetime import datetime as _dt_t
@@ -547,7 +572,8 @@ class ChiliEngine:
         """Write ordered batches to one partition shard and return its byte size.
 
         Batches are consumed once in iteration order. Supply at least one
-        DataFrame to define the schema. Every full row group has exactly
+        DataFrame to define the schema. All batches must satisfy the same key
+        rules as :meth:`write_partitioned_df`. Every full row group has exactly
         ``row_group_rows`` rows, with a shorter final group when needed.
         """
         if isinstance(partition, str):
@@ -565,7 +591,7 @@ class ChiliEngine:
             hdb_path: Root directory of the partitioned database.
         """
         self.fn_call("load", [hdb_path])
-        self._hdb_path = hdb_path
+        self._hdb_path = str(Path(hdb_path).resolve())
 
     def clear_partitioned_df(self) -> None:
         """Remove all loaded partitioned DataFrames from memory."""
@@ -582,8 +608,7 @@ class ChiliEngine:
         loads the HDB, evaluates *query* to obtain a ``LazyFrame``, and
         returns its ``describe_plan()`` string. The current engine state
         is unaffected. **Pepper syntax only** — chili-syntax queries will
-        fail to parse here even if the calling engine is in chili mode;
-        this matches parked-claude's behavior.
+        fail to parse here even if the calling engine is in chili mode.
 
         Args:
             query: A pepper-syntax query string (e.g.,
@@ -717,6 +742,11 @@ class ChiliEngine:
     def init_tick(
         self, schema: Dict[str, pl.DataFrame], log_dir: str, filename: date | str
     ) -> None:
+        """Open a writable tickerplant log and initialize its message counter.
+
+        If only the gzip archive exists, restore the plain log beside it.
+        Another writer on the same file prevents startup.
+        """
         self.load_tick()
         self.set_var(".tick.schema", schema)
         self.fn_call(".tick.createLog", [log_dir, filename])
@@ -792,7 +822,8 @@ class ChiliEngine:
                 ``filters`` are subscribed with a row-filter instead.
             filters: optional per-topic row filter
                 ``{topic: (column, [values])}``. Live broadcasts send only
-                matching rows; replay stays unfiltered. Each filtered topic
+                matching rows. History includes all rows for each requested
+                topic and leaves unrelated tables untouched. Each filtered topic
                 uses its own connection.
         """
         self.load_sub()

@@ -58,7 +58,8 @@ pub fn file_starts_with_gzip(file: &mut std::fs::File) -> Result<bool, SpicyErro
     let mut magic = [0u8; 2];
     let is_gzip = match file.read_exact(&mut magic) {
         Ok(()) => magic == GZIP_MAGIC,
-        Err(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(e) => return Err(SpicyError::OsErr(e.to_string())),
     };
     file.seek(SeekFrom::Start(0))
         .map_err(|e| SpicyError::Err(e.to_string()))?;
@@ -128,10 +129,24 @@ fn count_seq_messages_on_reader(
             break;
         }
         let mut header = [0u8; 16];
-        match reader.read_exact(&mut header) {
+        // With a compressed stream there is no known decompressed length.
+        // Only EOF before the first byte is a clean end of the sequence.
+        let mut start = 0;
+        if total_size.is_none() {
+            match reader.read(&mut header[..1]) {
+                Ok(0) => break,
+                Ok(_) => start = 1,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(SpicyError::OsErr(format!(
+                        "read frame at {valid_size}: {e}"
+                    )));
+                }
+            }
+        }
+        match reader.read_exact(&mut header[start..]) {
             Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof && total_size.is_none() => break,
-            Err(_) if !strict => break,
+            Err(e) if !strict && e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => {
                 return Err(SpicyError::Err(format!(
                     "failed to read frame header at offset {}: {}",
@@ -168,9 +183,9 @@ fn count_seq_messages_on_reader(
             let buffer = match read_len_from(reader, msg_size) {
                 Ok(b) => b,
                 Err(e) => {
-                    if strict {
+                    if strict || e.kind() != ErrorKind::UnexpectedEof {
                         return Err(SpicyError::Err(format!(
-                            "truncated frame payload at offset {} (expected {} bytes): {}",
+                            "failed to read frame payload at offset {} (expected {} bytes): {}",
                             valid_size, msg_size, e
                         )));
                     }
@@ -206,13 +221,12 @@ fn count_seq_messages_on_reader(
                     )));
                 }
                 Ok(_) => break,
-                Err(e) if strict => {
+                Err(e) => {
                     return Err(SpicyError::Err(format!(
                         "failed to read past frame at offset {}: {}",
                         valid_size, e
                     )));
                 }
-                Err(_) => break,
             }
         }
         count += 1;
@@ -229,7 +243,7 @@ fn open_sequence_payload_reader(
     use std::io::Read;
 
     let mut reader: Box<dyn Read> = if gzip {
-        Box::new(flate2::read::GzDecoder::new(file))
+        Box::new(flate2::read::MultiGzDecoder::new(file))
     } else {
         Box::new(file)
     };
@@ -323,38 +337,101 @@ pub fn count_seq_messages_strict(
     count_seq_messages_on_reader(file, must_deserialize, true, Some(total_size))
 }
 
-/// Open a `file://` path for writing: open (read+write+create, no truncate),
-/// detect `ConnType` from existing content (`New`/`File`/`Sequence`),
-/// then seek to EOF so subsequent writes append.
-///
-/// The returned writer is a [`SyncFile`], so calling `.flush()` on it will
-/// issue `fdatasync` to ensure data durability.
-///
-/// Returns `(writer, conn_type, msg_count)` where `msg_count` is the
-/// number of valid messages in the file (only non-zero for `Sequence` files).
-/// Take an exclusive advisory lock on a sequence log for as long as the file is
-/// open. The in-process duplicate-open check cannot see another process: two
-/// writers keep independent offsets, and opening truncates at the last complete
-/// frame. Plain text files are not locked (appending from several processes is
-/// fine). A filesystem without lock support is not an error.
-fn lock_log(file: &std::fs::File, path: &str) -> Result<(), SpicyError> {
-    match file.try_lock() {
-        Ok(()) => Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => Err(SpicyError::Err(format!(
-            "'{}' is open for writing in another process",
-            path
-        ))),
-        Err(std::fs::TryLockError::Error(e)) => {
-            warn!("cannot lock '{}' ({}), continuing without a lock", path, e);
-            Ok(())
+/// A repair must never race the owner of a live sequence file.
+pub(crate) fn lock_log(file: &std::fs::File, path: &str) -> Result<(), SpicyError> {
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => {
+            SpicyError::Err(format!("'{}' is open for writing in another process", path))
         }
+        std::fs::TryLockError::Error(e) => SpicyError::OsErr(format!("cannot lock '{path}': {e}")),
+    })
+}
+
+/// Sync directory entries on Unix after publishing or removing files.
+#[cfg(unix)]
+pub fn sync_directory(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(path).and_then(|directory| {
+        #[cfg(target_vendor = "apple")]
+        {
+            use std::os::fd::AsRawFd;
+            // Sync directory metadata with fsync; the file supplies the device flush.
+            loop {
+                // SAFETY: directory owns this descriptor for the duration of the call.
+                if unsafe { libc::fsync(directory.as_raw_fd()) } == 0 {
+                    break Ok(());
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    break Err(error);
+                }
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        directory.sync_all()
+    })
+}
+
+#[cfg(not(unix))]
+pub fn sync_directory(_path: &std::path::Path) -> std::io::Result<()> {
+    // Directory fsync is available on the Unix storage path.
+    Ok(())
+}
+
+/// Restore a dated gzip archive once, without replacing an existing writer's file.
+fn restore_tick_archive(path: &str) -> SpicyResult<()> {
+    use std::{fs::File, io::ErrorKind, path::Path};
+    let dest = Path::new(path);
+    let error = |e: std::io::Error| SpicyError::OsErr(format!("restore '{path}': {e}"));
+    if dest.try_exists().map_err(error)? {
+        return Ok(());
     }
+    let archive = match File::open(format!("{path}.gz")) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(error(e)),
+    };
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+    std::io::copy(&mut flate2::read::MultiGzDecoder::new(archive), &mut tmp).map_err(error)?;
+    let (mut input, mut magic) = (tmp.reopen().map_err(error)?, [0; 8]);
+    input.read_exact(&mut magic).map_err(error)?;
+    if magic != SEQ_MAGIC {
+        return Err(SpicyError::Err(format!(
+            "invalid sequence archive '{path}.gz'"
+        )));
+    }
+    count_seq_messages_strict(&mut input, false)?;
+    drop(input);
+    tmp.as_file().sync_all().map_err(error)?;
+    match tmp.persist_noclobber(dest) {
+        Ok(published) => {
+            sync_directory(parent).map_err(error)?;
+            #[cfg(target_vendor = "apple")]
+            published.sync_all().map_err(error)?;
+            drop(published);
+        }
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(error(e.error)),
+    }
+    Ok(())
 }
 
 pub fn prepare_file_writer(path: &str) -> Result<(Box<dyn ReadWrite>, ConnType, i64), SpicyError> {
+    prepare_writer(path, false)
+}
+
+pub(crate) fn prepare_writer(
+    path: &str,
+    tick: bool,
+) -> SpicyResult<(Box<dyn ReadWrite>, ConnType, i64)> {
     use std::fs;
     use std::io::{Read, Seek, SeekFrom};
-
+    if tick {
+        restore_tick_archive(path)?;
+    }
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -362,20 +439,29 @@ pub fn prepare_file_writer(path: &str) -> Result<(Box<dyn ReadWrite>, ConnType, 
         .truncate(false)
         .open(path)
         .map_err(|e| SpicyError::Err(e.to_string()))?;
+    // Re-read the length and header under the lock. A previous owner may
+    // have finished writing between inspection and acquisition.
+    let locked = tick || detect_conn_type(&mut file)? != ConnType::File;
+    if locked {
+        lock_log(&file, path)?;
+    }
     if file
         .metadata()
-        .map_err(|e| SpicyError::Err(e.to_string()))?
+        .map_err(|e| SpicyError::OsErr(e.to_string()))?
         .len()
         == 0
     {
-        lock_log(&file, path)?;
-        let rw: Box<dyn ReadWrite> = Box::new(SyncFile {
-            file,
-        });
+        let rw: Box<dyn ReadWrite> = Box::new(SyncFile { file });
         return Ok((rw, ConnType::New, 0));
     }
 
     if file_starts_with_gzip(&mut file)? {
+        if tick {
+            return Err(SpicyError::Err(format!(
+                "'{path}' is a read-only gzip archive, specify its plain log path"
+            )));
+        }
+        drop(file);
         let (count, _, _) = count_sequence_file_messages(path, false, false)?;
         let file = fs::OpenOptions::new()
             .read(true)
@@ -388,14 +474,24 @@ pub fn prepare_file_writer(path: &str) -> Result<(Box<dyn ReadWrite>, ConnType, 
     }
 
     let conn_type = detect_conn_type(&mut file)?;
+    if !locked && conn_type == ConnType::Sequence {
+        return Err(SpicyError::Err(format!(
+            "'{path}' changed while opening, retry"
+        )));
+    }
+    if tick && conn_type != ConnType::Sequence {
+        return Err(SpicyError::Err(format!("not a sequence file '{path}'")));
+    }
     let msg_count = if conn_type == ConnType::Sequence {
-        // Before the truncation below: a second process must not cut a frame
-        // the first one is still writing.
-        lock_log(&file, path)?;
         // detect_conn_type read 4 bytes; skip the remaining 4 of the 8-byte magic header
         let mut pad = [0u8; 4];
         file.read_exact(&mut pad)
             .map_err(|e| SpicyError::Err(format!("failed to read header, error: {}", e)))?;
+        if pad != [0; 4] {
+            return Err(SpicyError::Err(format!(
+                "invalid sequence header in '{path}'"
+            )));
+        }
         let (count, valid_size) = count_seq_messages(&mut file, false)?;
         // Truncate any torn/partial trailing frame so new writes start
         // right after the last valid message.
@@ -1585,5 +1681,42 @@ mod tz_coerce_tests {
             coerced.column("ts").unwrap().dtype(),
             &DataType::Datetime(TimeUnit::Milliseconds, Some(unsafe { TimeZone::new_unchecked("UTC") }))
         );
+    }
+}
+
+#[cfg(test)]
+mod sequence_reader_tests {
+    use super::count_seq_messages_on_reader;
+    use std::io::{self, Read};
+
+    struct ReadFailure;
+
+    impl Read for ReadFailure {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("simulated disk error"))
+        }
+    }
+
+    #[test]
+    fn repair_propagates_header_and_payload_io_errors() {
+        for decode in [false, true] {
+            let result = count_seq_messages_on_reader(&mut ReadFailure, decode, false, Some(25));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("simulated disk error")
+            );
+            let mut header = [0; 16];
+            header[0] = 1;
+            let mut reader = header.as_slice().chain(ReadFailure);
+            let result = count_seq_messages_on_reader(&mut reader, decode, false, Some(25));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("simulated disk error")
+            );
+        }
     }
 }

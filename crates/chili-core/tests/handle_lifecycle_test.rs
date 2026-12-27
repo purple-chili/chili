@@ -682,3 +682,23 @@ fn a_log_held_by_another_engine_cannot_be_opened() {
     first.close_handle(&h).unwrap();
     open_log(&second, &path);
 }
+
+#[test]
+fn shutdown_releases_workers_and_self_reference() {
+    let mut state = EngineState::initialize();
+    state.set_interval(60_000);
+    state.set_memory_limit(100_000.0);
+    let state = Arc::new(state);
+    let weak = Arc::downgrade(&state);
+    state.set_arc_self(state.clone()).unwrap();
+    state.start_job_scheduler();
+    state.start_memory_monitor();
+    let listener = EngineState::bind_tcp_listener(0, false).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    state.install_tcp_listener(listener, vec![]).unwrap();
+    state.shutdown();
+    state.shutdown();
+    let _rebound = EngineState::bind_tcp_listener(port.into(), false).unwrap();
+    drop(state);
+    assert!(weak.upgrade().is_none());
+}

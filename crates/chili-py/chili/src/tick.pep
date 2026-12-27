@@ -1,30 +1,26 @@
 .tick.schema: {};
 
 .tick.createLog: {[logDir; filename]
-  .tick.msgLog: logDir + filename;
-  // Recovery: if the plain dated path is missing but <date>.gz exists
-  // (hk / log-rotation layout), use the gzip archive.
-  if[(not exists .tick.msgLog) & exists[.tick.msgLog + ".gz"];
-    .tick.msgLog: .tick.msgLog + ".gz"
-  ];
-  .tick.logFile: "file://" + .tick.msgLog;
-  // tick is using handle 0 for internal tick count (message count from validateSeq).
-  // Set, not add: a second createLog on the same engine must not stack the
-  // new log's count on top of the old one.
-  tock[0; .broker.validateSeq[.tick.msgLog; 0b]];
-  // close existing handle
-  if[not null get[`.tick.msgHandle];.handle.close get[`.tick.msgHandle]];
-  .tick.msgHandle: .handle.open .tick.logFile;
+  path: logDir + filename;
+  // Only the locked writer may repair a torn tail and initialize tick[0].
+  if[not null get[`.tick.msgHandle]; .handle.close get[`.tick.msgHandle]];
+  .tick.msgHandle: .broker.openLog[path];
+  .tick.msgLog: path;
+  .tick.logFile: "file://" + path;
+  .tick.msgHandle
 };
 
 .tick.rollLog: {[logDir; filename]
-  .tick.msgLog: logDir + filename;
-  .tick.logFile: "file://" + .tick.msgLog;
+  path: logDir + filename;
+  uri: "file://" + path;
   // Rotate and set tick[0] to the new log's message count in one lpt_lock
   // section: a .tick.upd running between a rotation and a separate counter
   // reset left the replay bound one frame short for the rest of the log.
   // Rolling to the log that is already open changes nothing.
-  .handle.rotateTick[.tick.msgHandle; .tick.logFile; 0];
+  result: .handle.rotateTick[.tick.msgHandle; uri; 0];
+  .tick.msgLog: path;
+  .tick.logFile: uri;
+  result
 };
 
 .tick.upd: {[table; data]

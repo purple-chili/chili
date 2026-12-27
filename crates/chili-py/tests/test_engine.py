@@ -1,5 +1,7 @@
 """Tests for :class:`chili.engine.ChiliEngine`."""
 
+from pathlib import Path
+
 import polars as pl
 import pytest
 from chili import ChiliEngine
@@ -562,9 +564,7 @@ class TestOverwritePartition:
         result = engine.write_partitioned_df(
             new_df, tmp_hdb, "ohlcv_1d", "2024.01.01", overwrite=True
         )
-        # wpar returns bytes-written or row-count depending on shard layout;
-        # the contract here is "did not error" + "returned a non-zero int."
-        assert isinstance(result, int)
+        assert result == (Path(tmp_hdb) / "ohlcv_1d" / "2024.01.01_0000").stat().st_size
         assert result > 0
 
     def test_overwrite_partition_with_zstd(

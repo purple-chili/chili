@@ -39,19 +39,19 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use chili_core::constant::{NS_IN_DAY, UNIX_EPOCH_DAY};
 use chili_core::utils::guard_eval;
-use chili_core::{EngineState, SpicyObj, Stack};
+use chili_core::{EngineState, SpicyError, SpicyObj, Stack};
 use chili_op::{BUILT_IN_FN, LOG_FN, OrderedPartitionWriter};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use indexmap::IndexMap;
 use polars::frame::DataFrame;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyBytes, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyInt, PyList, PyString, PyTime,
     PyTuple, PyTzInfo,
 };
 use pyo3::{create_exception, intern};
-use pyo3_polars::{PyDataFrame, PyLazyFrame, PySeries};
+use pyo3_polars::{PyDataFrame, PySeries};
 
 // ---------------------------------------------------------------------------
 // Exception hierarchy (all inherit from `ChiliError` → `RuntimeError`)
@@ -164,7 +164,9 @@ fn spicy_from_py_bound(any: &Bound<'_, PyAny>) -> PyResult<SpicyObj> {
     } else if any.is_instance_of::<PyDateTime>() {
         let datetime: DateTime<Utc> = any.extract()?;
         Ok(SpicyObj::Timestamp(
-            datetime.timestamp_nanos_opt().unwrap_or(0),
+            datetime
+                .timestamp_nanos_opt()
+                .ok_or_else(|| PyOverflowError::new_err("timestamp out of nanosecond range"))?,
         ))
     } else if any.is_instance_of::<PyDate>() {
         let date = any.cast::<PyDate>()?;
@@ -178,7 +180,9 @@ fn spicy_from_py_bound(any: &Bound<'_, PyAny>) -> PyResult<SpicyObj> {
         ))
     } else if any.is_instance_of::<PyDelta>() {
         let delta: Duration = any.extract()?;
-        Ok(SpicyObj::Duration(delta.num_nanoseconds().unwrap_or(0)))
+        Ok(SpicyObj::Duration(delta.num_nanoseconds().ok_or_else(
+            || PyOverflowError::new_err("duration out of nanosecond range"),
+        )?))
     } else if any.is_instance_of::<PyDict>() {
         let py_dict = any.cast::<PyDict>()?;
         let mut dict = IndexMap::with_capacity(py_dict.len());
@@ -215,6 +219,34 @@ fn spicy_from_py_bound(any: &Bound<'_, PyAny>) -> PyResult<SpicyObj> {
             "Unsupported Python type for chili conversion: {}",
             any.get_type().name()?
         )))
+    }
+}
+
+// Python and Rust Polars need not share a serialized DSL schema. Retain the
+// native plan (including pinned file mappings) until Python collects it.
+#[pyclass(frozen)]
+struct NativeQuery {
+    plan: polars::prelude::LazyFrame,
+    pid: u32,
+}
+
+#[pymethods]
+impl NativeQuery {
+    fn collect(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
+        if self.pid != process::id() {
+            return Err(PyRuntimeError::new_err(
+                "cannot collect an inherited Chili plan after fork",
+            ));
+        }
+        py.detach(|| {
+            map_spicy_error(guard_eval("lazy collect", || {
+                self.plan
+                    .clone()
+                    .collect()
+                    .map(PyDataFrame)
+                    .map_err(|e| SpicyError::EvalErr(e.to_string()))
+            }))
+        })
     }
 }
 
@@ -316,7 +348,27 @@ fn spicy_to_py(py: Python<'_>, obj: SpicyObj) -> PyResult<Py<PyAny>> {
         SpicyObj::DataFrame(df) => Ok(PyDataFrame(df).into_pyobject(py)?.into_any().unbind()),
         SpicyObj::Series(s) => Ok(PySeries(s).into_pyobject(py)?.into_any().unbind()),
         SpicyObj::Err(msg) => Err(ChiliError::new_err(msg)),
-        SpicyObj::LazyFrame(lf) => Ok(PyLazyFrame(lf).into_pyobject(py)?.into_any().unbind()),
+        SpicyObj::LazyFrame(mut lf) => {
+            let schema = py.detach(|| {
+                map_spicy_error(guard_eval("lazy schema", || {
+                    lf.collect_schema()
+                        .map_err(|e| SpicyError::EvalErr(e.to_string()))
+                }))
+            })?;
+            let empty = PyDataFrame(DataFrame::empty_with_schema(&schema));
+            let query = Py::new(
+                py,
+                NativeQuery {
+                    plan: lf,
+                    pid: process::id(),
+                },
+            )?;
+            Ok(py
+                .import("chili.engine")?
+                .getattr("_lazy_from_native")?
+                .call1((query, empty))?
+                .unbind())
+        }
         SpicyObj::Expr(expr) => expr_to_py(py, expr),
         other => Ok(other.to_string().into_pyobject(py)?.into_any().unbind()),
     }
@@ -327,6 +379,18 @@ fn spicy_to_py(py: Python<'_>, obj: SpicyObj) -> PyResult<Py<PyAny>> {
 struct PyEngineState {
     inner: Arc<EngineState>,
     init_pid: u32,
+}
+
+impl Drop for PyEngineState {
+    fn drop(&mut self) {
+        if self.init_pid == process::id() {
+            self.inner.shutdown();
+        } else {
+            // The inherited worker handles and mutexes cannot be joined or
+            // dropped safely in a fork child. The OS reclaims its private copy.
+            std::mem::forget(Arc::clone(&self.inner));
+        }
+    }
 }
 
 impl PyEngineState {
@@ -680,10 +744,10 @@ impl PyEngineState {
     }
 
     /// Return the number of entries in the LRU parse cache.
-    fn parse_cache_len(&self) -> usize {
+    fn parse_cache_len(&self) -> PyResult<usize> {
         // Safe to read, but keep behavior consistent.
-        let _ = self.check_fork();
-        self.inner.parse_cache_len()
+        self.check_fork()?;
+        Ok(self.inner.parse_cache_len())
     }
 
     /// Return the tick counter at the given index (default 0).
@@ -804,9 +868,9 @@ impl PyEngineState {
     }
 
     /// Return the number of partitioned tables currently loaded.
-    fn table_count(&self) -> usize {
-        let _ = self.check_fork();
-        self.inner.par_df_count()
+    fn table_count(&self) -> PyResult<usize> {
+        self.check_fork()?;
+        Ok(self.inner.par_df_count())
     }
 
     /// Schedule a registered pepper function to fire at `start_time` on
@@ -857,7 +921,13 @@ impl PyEngineState {
                 let local_offset_sec = chrono::TimeZone::timestamp_nanos(&chrono::Local, utc_ns)
                     .offset()
                     .local_minus_utc() as i64;
-                SpicyObj::Timestamp(utc_ns + local_offset_sec * 1_000_000_000)
+                SpicyObj::Timestamp(
+                    utc_ns
+                        .checked_add(local_offset_sec * 1_000_000_000)
+                        .ok_or_else(|| {
+                            PyOverflowError::new_err("local timestamp out of nanosecond range")
+                        })?,
+                )
             }
             other => other,
         };
@@ -921,11 +991,7 @@ impl PyEngineState {
                 .map_err(|e| e.to_string())?;
             let query_obj = SpicyObj::String(query);
             let mut stack = Stack::new(None, 0, 0, "");
-            let source = if self.inner.is_repl_use_chili_syntax() {
-                "plan.chi"
-            } else {
-                "plan.pep"
-            };
+            let source = "plan.pep";
             let obj = plan_state
                 .eval(&mut stack, &query_obj, source)
                 .map_err(|e| e.to_string())?;

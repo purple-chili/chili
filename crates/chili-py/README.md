@@ -8,7 +8,7 @@ Python bindings for [Chili](https://purple-chili.github.io/)'s `EngineState`, po
 pip install chili-sauce
 ```
 
-Requires Python ≥ 3.10.
+Requires Python ≥ 3.10. Pip installs `polars>=1.39.3,<2` with the wheel.
 
 ## Quick Start
 
@@ -32,6 +32,30 @@ engine.set_var("df", df)
 engine.get_var("df")
 ```
 
+## Lazy queries and shutdown
+
+Enable lazy execution on the engine and request a lazy result for the query.
+
+```python
+with_data = ChiliEngine(pepper=True, lazy=True)
+try:
+    with_data.set_var("t", df)
+    result = with_data.eval("select a from t where b>4", lazy=True)
+    assert result.collect()["a"].to_list() == [2, 3]
+finally:
+    with_data.shutdown()
+```
+
+The Python LazyFrame keeps the native plan and its mapped shards alive.
+Collection runs the Chili query before applying further Python operations,
+so put selective filters and projections in the query. Repeated collections
+rerun the native plan. The default `eval(..., lazy=False)` returns eager frames.
+`query_plan` accepts Pepper syntax in either engine mode.
+
+Call `shutdown()` when retiring an engine. It cancels pending jobs, waits for
+workers, closes IPC handles and releases the listen port. Repeated calls are safe.
+Use `stop_tcp_listener()` to release only the listener.
+
 ## IPC / Remote Queries
 
 ```python
@@ -45,6 +69,11 @@ engine.sync(h, ["set", "a", 2])       # list   — sent as a function call (func
 
 `sync` and `async_` can be called from several Python threads at once, each on
 its own handle.
+
+`init_tick` restores a missing plain log from its `.gz` archive before
+publishing. The archive remains unchanged. A second writer cannot repair or
+open an active log. `subscribe` initializes and replays the requested topics
+only. Live row filters leave historical rows within those topics unfiltered.
 
 ## Features
 
@@ -69,8 +98,18 @@ its own handle.
 | `dict`              | `Dict`      |
 | `datetime.date`     | `Date`      |
 | `datetime.time`     | `Time`      |
-| `datetime.datetime` | `Datetime`  |
+| `datetime.datetime` | `Timestamp` |
+| `datetime.timedelta` | `Duration` |
 | `polars.DataFrame`  | `DataFrame` |
+
+Python datetimes and timedeltas must fit in signed 64-bit nanoseconds.
+Out-of-range values raise `OverflowError`.
+
+`write_partitioned_df` and `write_partitioned_df_custom` return the incoming
+shard's encoded size in bytes, even when merging it into an existing partition.
+Every input frame must either omit the partition column or supply the exact
+partition value on every row, with `pl.Date` for `date` and `pl.Int64` for
+`year`. Null keys are rejected before publication.
 
 `ChiliEngine.write_partitioned_df_batches` accepts an iterable of already
 ordered Polars DataFrames and writes a date or year partition one row group at

@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "chili-core"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "ariadne",
@@ -356,6 +356,7 @@ dependencies = [
  "glob",
  "indexmap",
  "indicatif",
+ "libc",
  "log",
  "lru",
  "ndarray",
@@ -368,6 +369,7 @@ dependencies = [
  "serde_json",
  "socket2",
  "sysinfo 0.40.3",
+ "tempfile",
  "thiserror",
  "unicode-width",
  "whoami",
@@ -375,14 +377,13 @@ dependencies = [
 
 [[package]]
 name = "chili-op"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "chili-core",
  "chrono",
  "chrono-tz",
  "glob",
  "indexmap",
- "libc",
  "log",
  "ndarray",
  "num",
@@ -400,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "chili-parser"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "ariadne",
  "chumsky",
@@ -409,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "chili-py"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "chili-core",
  "chili-op",

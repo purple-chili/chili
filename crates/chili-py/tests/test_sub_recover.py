@@ -144,3 +144,45 @@ def test_each_handle_recovers_its_own_topics_and_filter():
         assert _await(lambda: _ns(s, "trade"), [0, 1, 2]) == [0, 1, 2]
         s.shutdown()
         tp.shutdown()
+
+
+def test_initial_partial_replay_preserves_unrelated_variables(tmp_path):
+    port = _free_port()
+    tp = _tp(port, str(tmp_path))
+    try:
+        _trade(tp, 1, "b")
+        _quote(tp, 100)
+        for filters in [None, {"trade": ("sym", ["a"])}]:
+            s = ChiliEngine(pepper=True)
+            try:
+                s.set_var("quote", QUOTE.vstack(pl.DataFrame({"n": [-1]})))
+                s.subscribe(f"chili://127.0.0.1:{port}", ["trade"], filters=filters)
+                assert _ns(s, "trade") == [1]
+                assert _ns(s, "quote") == [-1]
+            finally:
+                s.shutdown()
+    finally:
+        tp.shutdown()
+
+
+def test_initial_multi_handle_replay_does_not_reset_another_topic(tmp_path):
+    port = _free_port()
+    tp = _tp(port, str(tmp_path))
+    s = ChiliEngine(pepper=True)
+    try:
+        _trade(tp, 10, "b")
+        _quote(tp, 100)
+        s.subscribe(
+            f"chili://127.0.0.1:{port}",
+            ["trade", "quote"],
+            filters={"trade": ("sym", ["a"])},
+        )
+        assert _ns(s, "trade") == [10]
+        assert _ns(s, "quote") == [100]
+        _trade(tp, 11, "a")
+        _quote(tp, 101)
+        assert _await(lambda: _ns(s, "trade"), [10, 11]) == [10, 11]
+        assert _await(lambda: _ns(s, "quote"), [100, 101]) == [100, 101]
+    finally:
+        s.shutdown()
+        tp.shutdown()

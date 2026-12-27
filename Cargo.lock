@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "chili-bin"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "chili-core",
  "chili-op",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "chili-core"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "ariadne",
@@ -477,6 +477,7 @@ dependencies = [
  "glob",
  "indexmap",
  "indicatif",
+ "libc",
  "log",
  "lru",
  "ndarray",
@@ -498,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "chili-op"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "chili-core",
  "chrono",
@@ -506,7 +507,6 @@ dependencies = [
  "criterion",
  "glob",
  "indexmap",
- "libc",
  "log",
  "ndarray",
  "ndarray-linalg",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "chili-parser"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "ariadne",
  "chumsky",

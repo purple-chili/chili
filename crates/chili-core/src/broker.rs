@@ -149,6 +149,7 @@ fn validate_seq(args: &[&SpicyObj]) -> SpicyResult<SpicyObj> {
         .open(path)
         .map_err(|e| SpicyError::Err(format!("failed to open file '{}': {}", path, e)))?;
 
+    utils::lock_log(&file, path)?;
     if file
         .metadata()
         .map_err(|e| SpicyError::Err(e.to_string()))?
@@ -159,6 +160,7 @@ fn validate_seq(args: &[&SpicyObj]) -> SpicyResult<SpicyObj> {
     }
 
     if utils::file_starts_with_gzip(&mut file)? {
+        drop(file);
         let (count, _, _) = utils::count_sequence_file_messages(path, must_deserialize, false)?;
         return Ok(SpicyObj::I64(count));
     }
@@ -170,6 +172,11 @@ fn validate_seq(args: &[&SpicyObj]) -> SpicyResult<SpicyObj> {
             let mut pad = [0u8; 4];
             file.read_exact(&mut pad)
                 .map_err(|e| SpicyError::Err(format!("failed to read header '{}': {}", path, e)))?;
+            if pad != [0; 4] {
+                return Err(SpicyError::Err(format!(
+                    "invalid sequence header in '{path}'"
+                )));
+            }
             let (count, valid_size) = utils::count_seq_messages(&mut file, must_deserialize)?;
             file.set_len(valid_size)
                 .map_err(|e| SpicyError::Err(format!("failed to set valid size '{}': {}", path, e)))?;
@@ -204,6 +211,17 @@ fn list_subscribers(
 
 pub static BROKER_FN: LazyLock<HashMap<String, Func>> = LazyLock::new(|| {
     [
+        (
+            ".broker.openLog".to_owned(),
+            Func::new_side_effect_built_in_fn(
+                Some(Box::new(|state, _, args| {
+                    state.open_tick_log(args[0].str()?)
+                })),
+                1,
+                ".broker.openLog",
+                &["path"],
+            ),
+        ),
         (
             ".broker.validateSeq".to_owned(),
             Func::new_built_in_fn(
